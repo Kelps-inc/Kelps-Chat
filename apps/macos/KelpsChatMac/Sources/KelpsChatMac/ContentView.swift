@@ -135,7 +135,8 @@ private struct SidebarView: View {
                     users: room == chat.currentRoom ? chat.currentRoomUsers : [],
                     myNick: chat.nickname,
                     voiceEnabled: chat.voiceEnabled,
-                    isMuted: chat.isMuted
+                    isMuted: chat.isMuted,
+                    speakingUsers: chat.speakingUsers
                 ) {
                     if room != chat.currentRoom { chat.joinRoom(named: room) }
                 }
@@ -188,14 +189,15 @@ private struct ConnectionFormView: View {
 // MARK: - Channel row (TeamSpeak style)
 
 private struct ChannelRow: View {
-    let name:         String
-    let userCount:    Int
-    let isCurrent:    Bool
-    let users:        [String]
-    let myNick:       String
-    let voiceEnabled: Bool
-    let isMuted:      Bool
-    let action:       () -> Void
+    let name:          String
+    let userCount:     Int
+    let isCurrent:     Bool
+    let users:         [String]
+    let myNick:        String
+    let voiceEnabled:  Bool
+    let isMuted:       Bool
+    let speakingUsers: Set<String>
+    let action:        () -> Void
 
     @State private var isHovered = false
 
@@ -246,7 +248,7 @@ private struct ChannelRow: View {
                         UserRow(
                             nick: user,
                             isMe: user == myNick,
-                            isSpeaking: false,
+                            isSpeaking: speakingUsers.contains(user) && !(user == myNick && isMuted),
                             isMuted: user == myNick ? isMuted : false,
                             hasVoice: user == myNick ? voiceEnabled : false
                         )
@@ -270,8 +272,16 @@ private struct UserRow: View {
 
     var body: some View {
         HStack(spacing: 7) {
-            // Avatar
+            // Avatar com anel verde quando falando
             ZStack {
+                // Anel de voz — aparece/desaparece com animação suave
+                Circle()
+                    .strokeBorder(Color.green, lineWidth: 1.5)
+                    .frame(width: 22, height: 22)
+                    .shadow(color: Color.green.opacity(0.55), radius: 3)
+                    .opacity(isSpeaking ? 1 : 0)
+                    .scaleEffect(isSpeaking ? 1 : 0.85)
+
                 Circle()
                     .fill(isMe ? Color.accentColor.opacity(0.8) : Color.secondary.opacity(0.25))
                     .frame(width: 20, height: 20)
@@ -279,12 +289,7 @@ private struct UserRow: View {
                     .font(.system(size: 9, weight: .bold))
                     .foregroundStyle(.white)
             }
-            .overlay {
-                if isSpeaking {
-                    Circle()
-                        .strokeBorder(Color.green, lineWidth: 1.5)
-                }
-            }
+            .animation(.spring(response: 0.2, dampingFraction: 0.7), value: isSpeaking)
 
             Text(nick + (isMe ? " (eu)" : ""))
                 .font(.system(size: 11.5, weight: isMe ? .semibold : .regular))
@@ -508,12 +513,12 @@ private struct VoiceParticipantsPanel: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
-                    ForEach(chat.currentRoomUsers.isEmpty ? [chat.nickname] : chat.currentRoomUsers,
-                            id: \.self) { user in
+                    ForEach(chat.voiceUsers, id: \.self) { user in
                         VoiceCard(
-                            nick: user,
-                            isMe: user == chat.nickname,
-                            isMuted: user == chat.nickname ? chat.isMuted : false
+                            nick:       user,
+                            isMe:       user == chat.nickname,
+                            isMuted:    user == chat.nickname ? chat.isMuted : false,
+                            isSpeaking: chat.speakingUsers.contains(user) && !(user == chat.nickname && chat.isMuted)
                         )
                     }
                 }
@@ -527,13 +532,24 @@ private struct VoiceParticipantsPanel: View {
 }
 
 private struct VoiceCard: View {
-    let nick:    String
-    let isMe:    Bool
-    let isMuted: Bool
+    let nick:       String
+    let isMe:       Bool
+    let isMuted:    Bool
+    let isSpeaking: Bool
 
     var body: some View {
         VStack(spacing: 7) {
             ZStack {
+                // Anel de fala — escala e opacidade animados como no Discord
+                Circle()
+                    .strokeBorder(Color.green, lineWidth: isSpeaking ? 2.5 : 0)
+                    .frame(width: 52, height: 52)
+                    .shadow(color: Color.green.opacity(isSpeaking ? 0.6 : 0), radius: 6)
+                    .scaleEffect(isSpeaking ? 1 : 0.88)
+                    .opacity(isSpeaking ? 1 : 0)
+                    .animation(.spring(response: 0.22, dampingFraction: 0.65), value: isSpeaking)
+
+                // Avatar
                 Circle()
                     .fill(isMe ? Color.accentColor.opacity(0.9) : Color.secondary.opacity(0.3))
                     .frame(width: 44, height: 44)
@@ -554,10 +570,11 @@ private struct VoiceCard: View {
 
             Text(nick + (isMe ? " (eu)" : ""))
                 .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(isSpeaking ? Color.green.opacity(0.9) : Color.secondary)
                 .lineLimit(1)
+                .animation(.easeInOut(duration: 0.15), value: isSpeaking)
         }
-        .frame(width: 60)
+        .frame(width: 64)
     }
 }
 

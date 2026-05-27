@@ -24,8 +24,13 @@ final class ChatViewModel: ObservableObject {
     @Published var currentRoomUsers: [String]       = []
 
     // ── Voice ────────────────────────────────────────────────────────────────
-    @Published var voiceEnabled = false
-    @Published var isMuted      = false
+    @Published var voiceEnabled  = false
+    @Published var isMuted       = false
+    @Published var voiceUsers: [String] = []
+
+    /// Nick de cada usuário que está falando agora.
+    /// Atualizado pelo VoiceEngine (local) e pelo parsing dos pacotes UDP (remoto).
+    @Published var speakingUsers: Set<String> = []
 
     var canSend: Bool { state == .connected }
 
@@ -34,6 +39,11 @@ final class ChatViewModel: ObservableObject {
     private var connection:      NWConnection?
     private var audioConnection: NWConnection?
     private let voice = VoiceEngine()
+
+    /// Timers de silêncio por usuário remoto.
+    /// Cada pacote recebido reinicia o timer; quando ele dispara (800 ms sem
+    /// pacotes) o usuário é removido de speakingUsers.
+    private var speakingTimers: [String: Timer] = [:]
 
     /// Timer de sincronização periódica — garante que o painel de usuários
     /// e salas seja atualizado mesmo quando um aviso de desconexão é perdido
@@ -79,11 +89,46 @@ final class ChatViewModel: ObservableObject {
         audioConnection  = nil
         voiceEnabled     = false
         isMuted          = false
+        voiceUsers       = []
         state            = .disconnected
         currentRoom      = "Lobby"
         currentRoomUsers = []
         status           = "Desconectado"
+        clearSpeakingState()
         if shouldAppend { appendNotice("Conexao encerrada.") }
+    }
+
+    // MARK: - Speaking state
+
+    /// Marca ou desmarca um usuário como falando.
+    ///
+    /// Para o usuário local (isSpeaking = true/false) o estado é aplicado
+    /// diretamente.  Para usuários remotos chamamos sempre com `on: true` e
+    /// deixamos um timer de 800 ms apagar o estado se nenhum novo pacote chegar.
+    private func setSpeaking(_ nick: String, on: Bool) {
+        speakingTimers[nick]?.invalidate()
+        if on {
+            speakingUsers.insert(nick)
+            // Timer de silêncio: remove o nick se ficar 800 ms sem pacotes
+            speakingTimers[nick] = Timer.scheduledTimer(
+                withTimeInterval: 0.8, repeats: false
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.speakingUsers.remove(nick)
+                    self?.speakingTimers.removeValue(forKey: nick)
+                }
+            }
+        } else {
+            speakingUsers.remove(nick)
+            speakingTimers.removeValue(forKey: nick)
+        }
+    }
+
+    /// Remove todos os estados de fala e cancela os timers pendentes.
+    private func clearSpeakingState() {
+        speakingTimers.values.forEach { $0.invalidate() }
+        speakingTimers.removeAll()
+        speakingUsers.removeAll()
     }
 
     // MARK: - Commands / Sending
@@ -139,9 +184,12 @@ final class ChatViewModel: ObservableObject {
     func toggleVoice() {
         if voiceEnabled {
             voice.stop()
+            sendLine("/voz off")
             audioConnection?.cancel()
             audioConnection = nil
             voiceEnabled    = false
+            voiceUsers.removeAll()
+            clearSpeakingState()
             appendNotice("Voz desligada.")
         } else {
             sendLine("/voz on")
@@ -149,7 +197,14 @@ final class ChatViewModel: ObservableObject {
         }
     }
 
-    func toggleMute() { isMuted.toggle() }
+    func toggleMute() {
+        isMuted.toggle()
+        if isMuted {
+            setSpeaking(nickname, on: false)
+        }
+    }
+
+    func refreshVoiceUsers() { sendLine("/voz usuarios") }
 
     // MARK: - Private: TCP
 
@@ -230,6 +285,12 @@ final class ChatViewModel: ObservableObject {
             return   // don't echo to chat
         }
 
+        // ── Voice participants list ─────────────────────────────────────────
+        if line.hasPrefix("[servidor] Voz em ") {
+            parseVoiceUsersList(line)
+            return
+        }
+
         // ── Room join ───────────────────────────────────────────────────────
         if line.hasPrefix("[servidor] Voce entrou na sala ") {
             let room = line
@@ -257,6 +318,7 @@ final class ChatViewModel: ObservableObject {
 
         // ── Peer join/leave notices ──────────────────────────────────────────
         updateUsersFromNotice(line)
+        updateVoiceUsersFromNotice(line)
 
         // ── Suppress voice-setup mechanics from main chat ────────────────────
         if line.hasPrefix("[servidor] Voz pronta no UDP") { return }
@@ -314,6 +376,17 @@ final class ChatViewModel: ObservableObject {
             .filter { !$0.isEmpty }
     }
 
+    private func parseVoiceUsersList(_ line: String) {
+        // "[servidor] Voz em Lobby: davi alice "
+        let afterPrefix = line.replacingOccurrences(of: "[servidor] Voz em ", with: "")
+        guard let colon = afterPrefix.firstIndex(of: ":") else { return }
+        let usersStr = String(afterPrefix[afterPrefix.index(after: colon)...])
+        voiceUsers = usersStr
+            .split(separator: " ")
+            .map(String.init)
+            .filter { !$0.isEmpty }
+    }
+
     private func updateUsersFromNotice(_ line: String) {
         // Joined current room
         if line.hasPrefix("[servidor] ") && line.hasSuffix(" entrou na sala.") {
@@ -338,6 +411,8 @@ final class ChatViewModel: ObservableObject {
         else if line.hasPrefix("[servidor] ") && line.hasSuffix(" saiu da sala.") {
             let nick = extractNick(from: line, suffix: " saiu da sala.")
             currentRoomUsers.removeAll { $0 == nick }
+            voiceUsers.removeAll { $0 == nick }
+            setSpeaking(nick, on: false)
             autoRefresh()
         }
 
@@ -345,7 +420,22 @@ final class ChatViewModel: ObservableObject {
         else if line.hasPrefix("[servidor] ") && line.hasSuffix(" saiu do chat.") {
             let nick = extractNick(from: line, suffix: " saiu do chat.")
             currentRoomUsers.removeAll { $0 == nick }
+            voiceUsers.removeAll { $0 == nick }
+            setSpeaking(nick, on: false)
             autoRefresh()
+        }
+    }
+
+    private func updateVoiceUsersFromNotice(_ line: String) {
+        if line.hasPrefix("[servidor] ") && line.hasSuffix(" entrou no chat de voz.") {
+            let nick = extractNick(from: line, suffix: " entrou no chat de voz.")
+            if !nick.isEmpty && !voiceUsers.contains(nick) {
+                voiceUsers.append(nick)
+            }
+        } else if line.hasPrefix("[servidor] ") && line.hasSuffix(" saiu do chat de voz.") {
+            let nick = extractNick(from: line, suffix: " saiu do chat de voz.")
+            voiceUsers.removeAll { $0 == nick }
+            setSpeaking(nick, on: false)
         }
     }
 
@@ -376,6 +466,9 @@ final class ChatViewModel: ObservableObject {
                 udp.send(content: payload, completion: .contentProcessed { _ in })
 
                 self.voiceEnabled = true
+                if !self.voiceUsers.contains(nick) {
+                    self.voiceUsers.append(nick)
+                }
                 self.appendNotice("Voz ativada – capturando audio em tempo real.")
 
                 // Wire voice engine to send over UDP
@@ -383,7 +476,34 @@ final class ChatViewModel: ObservableObject {
                     guard let self, !self.isMuted else { return }
                     self.sendAudioPacket(data)
                 }
+
+                // Indicador de fala — usuário local
+                self.voice.onSpeakingChanged = { [weak self] isSpeaking in
+                    guard let self else { return }
+                    guard !self.isMuted else {
+                        self.setSpeaking(self.nickname, on: false)
+                        return
+                    }
+                    if isSpeaking {
+                        self.setSpeaking(self.nickname, on: true)
+                    } else {
+                        self.setSpeaking(self.nickname, on: false)
+                    }
+                }
+
+                // Indicador de fala — usuários remotos
+                self.voice.onRemoteSpeaking = { [weak self] nick in
+                    guard let self else { return }
+                    if !self.voiceUsers.contains(nick) {
+                        self.voiceUsers.append(nick)
+                    }
+                    self.setSpeaking(nick, on: true)
+                }
+
                 self.voice.start()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    self?.refreshVoiceUsers()
+                }
 
                 // Start receiving remote audio
                 self.udpReceiveLoop(on: udp)

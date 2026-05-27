@@ -590,6 +590,40 @@ static void list_users(Client *client)
 }
 
 /**
+ * list_voice_users — Envia ao cliente a lista de usuários com voz ativa
+ *                    na sala atual.
+ *
+ * Formato: "[servidor] Voz em <sala>: nick1 nick2 \n"
+ */
+static void list_voice_users(Client *client)
+{
+    char   packet[KC_MAX_PACKET];
+    size_t used = 0;
+    int    room_id;
+    int    i;
+
+    mutex_lock(&state_mutex);
+    room_id = client->room_id;
+
+    used += (size_t)snprintf(packet + used, sizeof(packet) - used,
+                             "[servidor] Voz em %s: ",
+                             room_name_by_id_unlocked(room_id));
+
+    for (i = 0; i < KC_MAX_CLIENTS && used + 1 < sizeof(packet); i++) {
+        if (clients[i].active &&
+            clients[i].udp_registered &&
+            clients[i].room_id == room_id) {
+            used += (size_t)snprintf(packet + used, sizeof(packet) - used,
+                                     "%s ", clients[i].nick);
+        }
+    }
+
+    snprintf(packet + used, sizeof(packet) - used, "\n");
+    send_to_client(client, packet);
+    mutex_unlock(&state_mutex);
+}
+
+/**
  * create_room — Cria uma nova sala e move o cliente para ela.
  *
  * Passos:
@@ -838,6 +872,34 @@ static int handle_command(Client *client, const char *message)
         return 1;
     }
 
+    /* /voz usuarios — lista usuarios com endpoint UDP ativo na sala atual */
+    if (strcmp(message, "/voz usuarios") == 0) {
+        list_voice_users(client);
+        return 1;
+    }
+
+    /* /voz off — remove o endpoint UDP e avisa a sala */
+    if (strcmp(message, "/voz off") == 0) {
+        int was_registered;
+        int old_room_id;
+        char notice[KC_MAX_PACKET];
+
+        mutex_lock(&state_mutex);
+        was_registered = client->udp_registered;
+        old_room_id = client->room_id;
+        client->udp_registered = 0;
+        client->udp_addr_len = 0;
+        send_to_client(client, "[servidor] Voz desligada.\n");
+        mutex_unlock(&state_mutex);
+
+        if (was_registered) {
+            snprintf(notice, sizeof(notice), "%s saiu do chat de voz.", client->nick);
+            protocol_format_notice(packet, sizeof(packet), notice);
+            broadcast_room(old_room_id, packet, client);
+        }
+        return 1;
+    }
+
     /* /voz on — informa ao cliente como registrar o endpoint UDP de voz */
     if (strcmp(message, "/voz on") == 0) {
         snprintf(packet, sizeof(packet),
@@ -879,7 +941,12 @@ static void register_audio_endpoint(const char *packet,
                                     socklen_t addr_len)
 {
     char nick[KC_MAX_NICK];
+    char notice[KC_MAX_PACKET];
+    char message[KC_MAX_PACKET];
     int  i;
+    int  room_id = DEFAULT_ROOM_ID;
+    int  should_broadcast = 0;
+    Client *sender = NULL;
 
     /* Extrai o nickname do pacote de registro. */
     if (sscanf(packet, "KCVOICE %31s", nick) != 1) {
@@ -889,14 +956,23 @@ static void register_audio_endpoint(const char *packet,
     mutex_lock(&state_mutex);
     for (i = 0; i < KC_MAX_CLIENTS; i++) {
         if (clients[i].active && strcmp(clients[i].nick, nick) == 0) {
+            should_broadcast = !clients[i].udp_registered;
             clients[i].udp_registered = 1;
             memcpy(&clients[i].udp_addr, addr, addr_len);
             clients[i].udp_addr_len = addr_len;
+            room_id = clients[i].room_id;
+            sender = &clients[i];
             printf("[voz] endpoint UDP registrado para %s\n", clients[i].nick);
             break;
         }
     }
     mutex_unlock(&state_mutex);
+
+    if (should_broadcast && sender != NULL) {
+        snprintf(notice, sizeof(notice), "%s entrou no chat de voz.", nick);
+        protocol_format_notice(message, sizeof(message), notice);
+        broadcast_room(room_id, message, sender);
+    }
 }
 
 /**
@@ -937,18 +1013,41 @@ static void relay_audio_packet(const char *packet, int packet_len,
         return;
     }
 
-    /* Retransmite para os demais membros registrados da mesma sala. */
-    for (i = 0; i < KC_MAX_CLIENTS; i++) {
-        if (!clients[i].active      ||
-            !clients[i].udp_registered ||
-            clients[i].room_id != room_id ||
-            i == sender_index) {
-            continue;  /* pula: inativo, sem voz, outra sala ou remetente */
-        }
+    /*
+     * Monta pacote etiquetado com o nick do emissor para que os clientes
+     * possam identificar visualmente quem está falando (indicador de voz).
+     *
+     * Formato do pacote retransmitido:
+     *   [ nick do emissor : KC_MAX_NICK bytes, preenchido com '\0' ]
+     *   [ dados PCM brutos do cliente                              ]
+     *
+     * O receptor extrai os primeiros KC_MAX_NICK bytes como string
+     * (terminada em '\0') para obter o nick, e o restante como PCM.
+     */
+    {
+        char tagged[KC_MAX_NICK + 1500];  /* nick (32) + MTU máximo (1500) */
+        int  tagged_len;
 
-        sendto(audio_socket, packet, packet_len, 0,
-               (struct sockaddr *)&clients[i].udp_addr,
-               clients[i].udp_addr_len);
+        if (packet_len > 1500) packet_len = 1500;  /* trunca se necessário */
+
+        memset(tagged, 0, KC_MAX_NICK);
+        strncpy(tagged, clients[sender_index].nick, KC_MAX_NICK - 1);
+        memcpy(tagged + KC_MAX_NICK, packet, (size_t)packet_len);
+        tagged_len = KC_MAX_NICK + packet_len;
+
+        /* Retransmite para os demais membros registrados da mesma sala. */
+        for (i = 0; i < KC_MAX_CLIENTS; i++) {
+            if (!clients[i].active         ||
+                !clients[i].udp_registered ||
+                clients[i].room_id != room_id ||
+                i == sender_index) {
+                continue;  /* pula: inativo, sem voz, outra sala ou remetente */
+            }
+
+            sendto(audio_socket, tagged, tagged_len, 0,
+                   (struct sockaddr *)&clients[i].udp_addr,
+                   clients[i].udp_addr_len);
+        }
     }
 
     mutex_unlock(&state_mutex);
