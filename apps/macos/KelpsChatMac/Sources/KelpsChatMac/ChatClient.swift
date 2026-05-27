@@ -3,53 +3,61 @@ import Network
 
 @MainActor
 final class ChatViewModel: ObservableObject {
-    @Published var host = "127.0.0.1"
+
+    // ── Connection inputs ────────────────────────────────────────────────────
+    @Published var host     = "127.0.0.1"
     @Published var nickname = ""
     @Published var roomName = ""
-    @Published var input = ""
-    @Published var messages: [ChatMessage] = []
+    @Published var input    = ""
+
+    // ── State ────────────────────────────────────────────────────────────────
     @Published var state: ConnectionState = .disconnected
-    @Published var voiceEnabled = false
-    @Published var currentRoom = "Lobby"
-    @Published var rooms: [String] = ["Lobby"]
     @Published var status = "Informe o IP do servidor e seu nickname."
 
-    private let port: UInt16 = 5555
-    private var connection: NWConnection?
-    private var audioConnection: NWConnection?
+    // ── Chat ─────────────────────────────────────────────────────────────────
+    @Published var messages: [ChatMessage] = []
 
-    var canSend: Bool {
-        state == .connected
-    }
+    // ── Rooms / users ────────────────────────────────────────────────────────
+    @Published var rooms:            [String]       = ["Lobby"]
+    @Published var roomUserCounts:   [String: Int]  = ["Lobby": 0]
+    @Published var currentRoom:      String         = "Lobby"
+    @Published var currentRoomUsers: [String]       = []
+
+    // ── Voice ────────────────────────────────────────────────────────────────
+    @Published var voiceEnabled = false
+    @Published var isMuted      = false
+
+    var canSend: Bool { state == .connected }
+
+    // ── Private ──────────────────────────────────────────────────────────────
+    private let port: UInt16 = 5555
+    private var connection:      NWConnection?
+    private var audioConnection: NWConnection?
+    private let voice = VoiceEngine()
+
+    // MARK: - Connection
 
     func connect() {
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanNick = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        guard !cleanHost.isEmpty else {
-            status = "Informe o IP ou host do servidor."
-            return
-        }
-
-        guard !cleanNick.isEmpty else {
-            status = "Informe um nickname."
-            return
-        }
+        guard !cleanHost.isEmpty else { status = "Informe o IP do servidor."; return }
+        guard !cleanNick.isEmpty else { status = "Informe um nickname.";      return }
 
         disconnect(appendNotice: false)
-        state = .connecting
-        status = "Conectando em \(cleanHost):\(port)..."
+        state  = .connecting
+        status = "Conectando em \(cleanHost):\(port)…"
         appendNotice("Conectando em \(cleanHost):\(port)")
 
-        let endpointHost = NWEndpoint.Host(cleanHost)
-        let endpointPort = NWEndpoint.Port(rawValue: port)!
-        let conn = NWConnection(host: endpointHost, port: endpointPort, using: .tcp)
+        let conn = NWConnection(
+            host: NWEndpoint.Host(cleanHost),
+            port: NWEndpoint.Port(rawValue: port)!,
+            using: .tcp
+        )
         connection = conn
 
-        conn.stateUpdateHandler = { [weak self] newState in
-            Task { @MainActor in
-                self?.handleConnectionState(newState, nickname: cleanNick)
-            }
+        conn.stateUpdateHandler = { [weak self] s in
+            Task { @MainActor in self?.handleTCPState(s, nick: cleanNick) }
         }
 
         receiveLoop(on: conn)
@@ -57,39 +65,45 @@ final class ChatViewModel: ObservableObject {
     }
 
     func disconnect(appendNotice shouldAppend: Bool = true) {
-        connection?.cancel()
+        voice.stop()
         audioConnection?.cancel()
-        connection = nil
+        connection?.cancel()
+        connection      = nil
         audioConnection = nil
-        voiceEnabled = false
-        state = .disconnected
-        status = "Desconectado"
-
-        if shouldAppend {
-            appendNotice("Conexao encerrada.")
-        }
+        voiceEnabled    = false
+        isMuted         = false
+        state           = .disconnected
+        currentRoom     = "Lobby"
+        currentRoomUsers = []
+        status          = "Desconectado"
+        if shouldAppend { appendNotice("Conexao encerrada.") }
     }
+
+    // MARK: - Commands / Sending
 
     func sendInput() {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         input = ""
+
+        if text == "/sair" { sendLine(text); disconnect(); return }
+
         sendLine(text)
 
-        if text == "/sair" {
-            disconnect()
-        } else if !text.hasPrefix("/") {
-            messages.append(ChatMessage(text: text, isLocal: true, isNotice: false))
+        if !text.hasPrefix("/") {
+            messages.append(ChatMessage(
+                text: text, isLocal: true, isNotice: false, sender: nickname
+            ))
         }
     }
 
     func sendLine(_ line: String) {
-        guard let connection else { return }
+        guard let conn = connection else { return }
         let payload = Data((line + "\n").utf8)
-        connection.send(content: payload, completion: .contentProcessed { [weak self] error in
-            if let error {
+        conn.send(content: payload, completion: .contentProcessed { [weak self] err in
+            if let err {
                 Task { @MainActor in
-                    self?.appendNotice("Falha ao enviar: \(error.localizedDescription)")
+                    self?.appendNotice("Falha ao enviar: \(err.localizedDescription)")
                 }
             }
         })
@@ -102,73 +116,64 @@ final class ChatViewModel: ObservableObject {
         roomName = ""
     }
 
-    func joinRoom() {
-        let name = roomName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return }
-        joinRoom(named: name)
-    }
-
     func joinRoom(named name: String) {
+        guard name != currentRoom else { return }
         sendLine("/entrar \(name)")
-        roomName = ""
     }
 
-    func listRooms() {
-        sendLine("/salas")
-    }
+    func leaveRoom() { sendLine("/sair-sala") }
 
-    func leaveRoom() {
-        sendLine("/sair-sala")
-    }
+    func listRooms() { sendLine("/salas") }
 
-    func listUsers() {
-        sendLine("/usuarios")
-    }
+    func listUsers() { sendLine("/usuarios") }
+
+    // MARK: - Voice
 
     func toggleVoice() {
         if voiceEnabled {
+            voice.stop()
             audioConnection?.cancel()
             audioConnection = nil
-            voiceEnabled = false
-            appendNotice("Voz desligada neste app.")
-            return
+            voiceEnabled    = false
+            appendNotice("Voz desligada.")
+        } else {
+            sendLine("/voz on")
+            startAudioConnection()
         }
-
-        sendLine("/voz on")
-        registerAudioEndpoint()
     }
 
-    private func handleConnectionState(_ newState: NWConnection.State, nickname: String) {
-        switch newState {
+    func toggleMute() { isMuted.toggle() }
+
+    // MARK: - Private: TCP
+
+    private func handleTCPState(_ s: NWConnection.State, nick: String) {
+        switch s {
         case .ready:
-            state = .connected
+            state  = .connected
             status = "Conectado em \(host):\(port)"
             appendNotice("Conectado.")
-            sendLine(nickname)
-        case .failed(let error):
-            state = .disconnected
-            status = "Falha: \(error.localizedDescription)"
-            appendNotice("Falha na conexao: \(error.localizedDescription)")
+            sendLine(nick)
+        case .failed(let e):
+            state  = .disconnected
+            status = "Falha: \(e.localizedDescription)"
+            appendNotice("Falha na conexao: \(e.localizedDescription)")
         case .cancelled:
-            state = .disconnected
+            state  = .disconnected
         default:
             break
         }
     }
 
     nonisolated private func receiveLoop(on conn: NWConnection) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, isComplete, error in
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, done, err in
             if let data, !data.isEmpty, let text = String(data: data, encoding: .utf8) {
-                Task { @MainActor in
-                    self?.handleIncoming(text)
-                }
+                Task { @MainActor in self?.handleIncoming(text) }
             }
-
-            if error == nil && !isComplete {
+            if err == nil && !done {
                 self?.receiveLoop(on: conn)
             } else {
                 Task { @MainActor in
-                    self?.state = .disconnected
+                    self?.state  = .disconnected
                     self?.status = "Conexao encerrada pelo servidor."
                 }
             }
@@ -176,76 +181,233 @@ final class ChatViewModel: ObservableObject {
     }
 
     private func handleIncoming(_ text: String) {
-        let lines = text
-            .split(separator: "\n", omittingEmptySubsequences: true)
-            .map(String.init)
-
-        for line in lines {
-            if line == "Digite seu nickname:" {
-                continue
-            }
-            updateRoomState(from: line)
-            appendRemote(line)
+        for line in text.split(separator: "\n", omittingEmptySubsequences: true).map(String.init) {
+            if line == "Digite seu nickname:" { continue }
+            processLine(line)
         }
     }
 
-    private func updateRoomState(from line: String) {
+    // MARK: - Private: Line processing
+
+    private func processLine(_ line: String) {
+
+        // ── Rooms list ──────────────────────────────────────────────────────
         if line.hasPrefix("[servidor] Salas: ") {
-            let raw = line.replacingOccurrences(of: "[servidor] Salas: ", with: "")
-            let parsed = raw
-                .split(separator: " ")
-                .compactMap { item -> String? in
-                    guard let paren = item.firstIndex(of: "(") else { return nil }
-                    return String(item[..<paren])
-                }
-            if !parsed.isEmpty {
-                rooms = parsed
-            }
-            return
+            parseRoomsList(line)
+            return   // don't echo to chat
         }
 
+        // ── Users list ──────────────────────────────────────────────────────
+        if line.hasPrefix("[servidor] Usuarios em ") {
+            parseUsersList(line)
+            return   // don't echo to chat
+        }
+
+        // ── Room join ───────────────────────────────────────────────────────
         if line.hasPrefix("[servidor] Voce entrou na sala ") {
-            currentRoom = line
+            let room = line
                 .replacingOccurrences(of: "[servidor] Voce entrou na sala ", with: "")
-                .replacingOccurrences(of: ".", with: "")
-            if !rooms.contains(currentRoom) {
-                rooms.append(currentRoom)
-            }
-            return
+                .trimmingCharacters(in: CharacterSet(charactersIn: ".\n "))
+            didEnterRoom(room)
+        } else if line.hasPrefix("[servidor] Sala criada: ") {
+            // "Sala criada: X. Voce entrou nela."
+            let roomPart = line
+                .replacingOccurrences(of: "[servidor] Sala criada: ", with: "")
+                .components(separatedBy: ".")
+                .first ?? ""
+            didEnterRoom(roomPart)
+        } else if line.hasPrefix("[servidor] Voce voltou para o Lobby") ||
+                  line.hasPrefix("[servidor] Voce ja esta no Lobby") {
+            didEnterRoom("Lobby")
         }
 
-        if line == "[servidor] Voce voltou para o Lobby." {
+        // ── Welcome into lobby (first join) ─────────────────────────────────
+        if line == "[servidor] Voce entrou no Lobby. Use /ajuda para ver comandos." {
             currentRoom = "Lobby"
+            currentRoomUsers = []
+            autoRefresh()
+        }
+
+        // ── Peer join/leave notices ──────────────────────────────────────────
+        updateUsersFromNotice(line)
+
+        // ── Suppress voice-setup mechanics from main chat ────────────────────
+        if line.hasPrefix("[servidor] Voz pronta no UDP") { return }
+
+        appendRemote(line)
+    }
+
+    private func didEnterRoom(_ room: String) {
+        let trimmed = room.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        currentRoom = trimmed
+        if !rooms.contains(trimmed) { rooms.append(trimmed) }
+        currentRoomUsers = []
+        autoRefresh()
+    }
+
+    private func autoRefresh() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard self?.canSend == true else { return }
+            self?.listRooms()
+            self?.listUsers()
         }
     }
 
-    private func registerAudioEndpoint() {
-        let endpointHost = NWEndpoint.Host(host.trimmingCharacters(in: .whitespacesAndNewlines))
-        let endpointPort = NWEndpoint.Port(rawValue: port)!
-        let params = NWParameters.udp
-        let udp = NWConnection(host: endpointHost, port: endpointPort, using: params)
+    // MARK: - Private: Parsing
+
+    private func parseRoomsList(_ line: String) {
+        // "[servidor] Salas: Lobby(3) Sala1(1)"
+        let raw = line.replacingOccurrences(of: "[servidor] Salas: ", with: "")
+        let pairs: [(String, Int)] = raw
+            .split(separator: " ")
+            .compactMap { token -> (String, Int)? in
+                guard let openParen = token.firstIndex(of: "("),
+                      let closeParen = token.firstIndex(of: ")") else { return nil }
+                let name  = String(token[..<openParen])
+                let count = Int(token[token.index(after: openParen)..<closeParen]) ?? 0
+                return name.isEmpty ? nil : (name, count)
+            }
+        guard !pairs.isEmpty else { return }
+        rooms          = pairs.map(\.0)
+        roomUserCounts = Dictionary(uniqueKeysWithValues: pairs)
+
+        // Make sure current room is in list
+        if !rooms.contains(currentRoom) { rooms.insert(currentRoom, at: 0) }
+    }
+
+    private func parseUsersList(_ line: String) {
+        // "[servidor] Usuarios em Lobby: davi alice "
+        let afterPrefix = line.replacingOccurrences(of: "[servidor] Usuarios em ", with: "")
+        guard let colon = afterPrefix.firstIndex(of: ":") else { return }
+        let usersStr = String(afterPrefix[afterPrefix.index(after: colon)...])
+        currentRoomUsers = usersStr
+            .split(separator: " ")
+            .map(String.init)
+            .filter { !$0.isEmpty }
+    }
+
+    private func updateUsersFromNotice(_ line: String) {
+        // Joined current room
+        if line.hasPrefix("[servidor] ") && line.hasSuffix(" entrou na sala.") {
+            let nick = extractNick(from: line, suffix: " entrou na sala.")
+            if !nick.isEmpty && !currentRoomUsers.contains(nick) {
+                currentRoomUsers.append(nick)
+            }
+            // Refresh counts
+            autoRefresh()
+        }
+
+        // Returned to lobby
+        else if line.hasPrefix("[servidor] ") && line.hasSuffix(" entrou no Lobby.") {
+            let nick = extractNick(from: line, suffix: " entrou no Lobby.")
+            if currentRoom == "Lobby" && !nick.isEmpty && !currentRoomUsers.contains(nick) {
+                currentRoomUsers.append(nick)
+            }
+            autoRefresh()
+        }
+
+        // Left current room
+        else if line.hasPrefix("[servidor] ") && line.hasSuffix(" saiu da sala.") {
+            let nick = extractNick(from: line, suffix: " saiu da sala.")
+            currentRoomUsers.removeAll { $0 == nick }
+            autoRefresh()
+        }
+
+        // Disconnected
+        else if line.hasPrefix("[servidor] ") && line.hasSuffix(" saiu do chat.") {
+            let nick = extractNick(from: line, suffix: " saiu do chat.")
+            currentRoomUsers.removeAll { $0 == nick }
+            autoRefresh()
+        }
+    }
+
+    private func extractNick(from line: String, suffix: String) -> String {
+        line
+            .replacingOccurrences(of: "[servidor] ", with: "")
+            .replacingOccurrences(of: suffix, with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // MARK: - Private: Audio UDP
+
+    private func startAudioConnection() {
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let udp = NWConnection(
+            host: NWEndpoint.Host(cleanHost),
+            port: NWEndpoint.Port(rawValue: port)!,
+            using: .udp
+        )
         audioConnection = udp
 
-        udp.stateUpdateHandler = { [weak self] newState in
+        udp.stateUpdateHandler = { [weak self] s in
             Task { @MainActor in
-                if case .ready = newState {
-                    let nick = self?.nickname.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    let payload = Data("KCVOICE \(nick)".utf8)
-                    udp.send(content: payload, completion: .contentProcessed { _ in })
-                    self?.voiceEnabled = true
-                    self?.appendNotice("Voz registrada no backend UDP. Captura de audio vira a proxima etapa.")
+                guard let self, case .ready = s else { return }
+                // Register endpoint with server
+                let nick    = self.nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+                let payload = Data("KCVOICE \(nick)".utf8)
+                udp.send(content: payload, completion: .contentProcessed { _ in })
+
+                self.voiceEnabled = true
+                self.appendNotice("Voz ativada – capturando audio em tempo real.")
+
+                // Wire voice engine to send over UDP
+                self.voice.onSendPacket = { [weak self] data in
+                    guard let self, !self.isMuted else { return }
+                    self.sendAudioPacket(data)
                 }
+                self.voice.start()
+
+                // Start receiving remote audio
+                self.udpReceiveLoop(on: udp)
             }
         }
 
         udp.start(queue: .global(qos: .userInitiated))
     }
 
+    private func sendAudioPacket(_ data: Data) {
+        audioConnection?.send(content: data, completion: .contentProcessed { _ in })
+    }
+
+    private func udpReceiveLoop(on conn: NWConnection) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 1500) { [weak self] data, _, _, err in
+            if let data, !data.isEmpty {
+                Task { @MainActor in self?.voice.receivePacket(data) }
+            }
+            if err == nil {
+                Task { @MainActor in self?.udpReceiveLoop(on: conn) }
+            }
+        }
+    }
+
+    // MARK: - Private: Helpers
+
     private func appendRemote(_ text: String) {
-        messages.append(ChatMessage(text: text, isLocal: false, isNotice: text.hasPrefix("[servidor]")))
+        // Parse "[RoomName] nick: message" format to extract sender
+        var sender = ""
+        var displayText = text
+        if text.hasPrefix("[") && !text.hasPrefix("[servidor]") {
+            if let bracket = text.firstIndex(of: "]"),
+               let colon  = text.firstIndex(of: ":"),
+               colon > bracket {
+                let afterBracket = String(text[text.index(after: bracket)...])
+                sender = afterBracket
+                    .components(separatedBy: ":")
+                    .first?
+                    .trimmingCharacters(in: .whitespaces) ?? ""
+                displayText = text
+            }
+        }
+        messages.append(ChatMessage(
+            text:    displayText,
+            isLocal: false,
+            isNotice: text.hasPrefix("[servidor]"),
+            sender:  sender
+        ))
     }
 
     private func appendNotice(_ text: String) {
-        messages.append(ChatMessage(text: text, isLocal: false, isNotice: true))
+        messages.append(ChatMessage(text: text, isLocal: false, isNotice: true, sender: ""))
     }
 }
