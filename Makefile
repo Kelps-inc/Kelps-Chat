@@ -16,7 +16,7 @@ else
 	EXE :=
 endif
 
-.PHONY: all clean server client
+.PHONY: all clean server client macos-app
 
 all: server client
 
@@ -28,6 +28,9 @@ server: $(BUILD_DIR)
 
 client: $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(CLIENT_SRC) $(COMMON_SRC) $(LIBS) -o $(BUILD_DIR)/client$(EXE)
+
+macos-app:
+	./scripts/build_macos_app.sh
 
 clean:
 	rm -rf $(BUILD_DIR)

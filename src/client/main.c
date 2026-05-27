@@ -33,25 +33,46 @@ static thread_return_t THREAD_CALL receive_messages(void *arg)
 
 static void print_usage(const char *program)
 {
-    printf("Uso: %s <host> <porta>\n", program);
-    printf("Exemplo: %s 127.0.0.1 5555\n", program);
+    printf("Uso: %s [host] [porta]\n", program);
+    printf("Exemplo: %s 127.0.0.1 %s\n", program, KC_DEFAULT_PORT);
 }
 
 int main(int argc, char **argv)
 {
-    const char *host;
-    const char *port;
+    char host_input[128];
+    char port_input[16];
+    const char *host = NULL;
+    const char *port = KC_DEFAULT_PORT;
     ClientContext ctx;
     thread_t receiver_thread;
     char input[KC_MAX_MESSAGE];
 
-    if (argc < 3) {
+    if (argc > 3) {
         print_usage(argv[0]);
         return 1;
     }
 
-    host = argv[1];
-    port = argv[2];
+    if (argc >= 2) {
+        host = argv[1];
+    } else {
+        printf("IP ou host do servidor: ");
+        if (fgets(host_input, sizeof(host_input), stdin) == NULL) {
+            return 1;
+        }
+        protocol_trim_newline(host_input);
+        if (host_input[0] == '\0') {
+            snprintf(host_input, sizeof(host_input), "127.0.0.1");
+        }
+        host = host_input;
+    }
+
+    if (argc == 3) {
+        port = argv[2];
+    } else {
+        snprintf(port_input, sizeof(port_input), "%s", KC_DEFAULT_PORT);
+        port = port_input;
+        printf("Porta: %s\n", port);
+    }
 
     if (net_init() != 0) {
         fprintf(stderr, "Erro ao inicializar rede.\n");
@@ -68,6 +89,7 @@ int main(int argc, char **argv)
     }
 
     printf("Conectado em %s:%s\n", host, port);
+    printf("Digite /ajuda para ver os comandos.\n");
 
     if (thread_create(&receiver_thread, receive_messages, &ctx) != 0) {
         fprintf(stderr, "Erro ao criar thread receptora.\n");

@@ -3,4 +3,5 @@ services:
     build: .
     container_name: kelpschat-server
     ports:
-      - "5555:5555"
+      - "5555:5555/tcp"
+      - "5555:5555/udp"

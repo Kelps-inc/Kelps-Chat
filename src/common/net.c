@@ -153,6 +153,43 @@ socket_t net_create_server_socket(const char *port, int backlog)
     return server_socket;
 }
 
+socket_t net_create_udp_server_socket(const char *port)
+{
+    struct addrinfo hints;
+    struct addrinfo *result = NULL;
+    struct addrinfo *current = NULL;
+    socket_t udp_socket = SOCKET_INVALID;
+    int yes = 1;
+
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_flags = AI_PASSIVE;
+
+    if (getaddrinfo(NULL, port, &hints, &result) != 0) {
+        return SOCKET_INVALID;
+    }
+
+    for (current = result; current != NULL; current = current->ai_next) {
+        udp_socket = socket(current->ai_family, current->ai_socktype, current->ai_protocol);
+        if (udp_socket == SOCKET_INVALID) {
+            continue;
+        }
+
+        setsockopt(udp_socket, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, sizeof(yes));
+
+        if (bind(udp_socket, current->ai_addr, (int)current->ai_addrlen) == 0) {
+            break;
+        }
+
+        net_close(udp_socket);
+        udp_socket = SOCKET_INVALID;
+    }
+
+    freeaddrinfo(result);
+    return udp_socket;
+}
+
 socket_t net_connect_to_server(const char *host, const char *port)
 {
     struct addrinfo hints;

@@ -25,6 +25,7 @@ int net_send_all(socket_t sock, const char *buffer, size_t length);
 int net_send_text(socket_t sock, const char *text);
 int net_recv_line(socket_t sock, char *buffer, size_t buffer_size);
 socket_t net_create_server_socket(const char *port, int backlog);
+socket_t net_create_udp_server_socket(const char *port);
 socket_t net_connect_to_server(const char *host, const char *port);
 
 #endif
