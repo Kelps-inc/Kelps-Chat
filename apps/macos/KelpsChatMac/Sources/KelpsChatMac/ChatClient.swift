@@ -35,6 +35,11 @@ final class ChatViewModel: ObservableObject {
     private var audioConnection: NWConnection?
     private let voice = VoiceEngine()
 
+    /// Timer de sincronização periódica — garante que o painel de usuários
+    /// e salas seja atualizado mesmo quando um aviso de desconexão é perdido
+    /// (ex.: desconexão abrupta sem FIN TCP ou notificação do servidor).
+    private var syncTimer: Timer?
+
     // MARK: - Connection
 
     func connect() {
@@ -65,17 +70,19 @@ final class ChatViewModel: ObservableObject {
     }
 
     func disconnect(appendNotice shouldAppend: Bool = true) {
+        syncTimer?.invalidate()
+        syncTimer = nil
         voice.stop()
         audioConnection?.cancel()
         connection?.cancel()
-        connection      = nil
-        audioConnection = nil
-        voiceEnabled    = false
-        isMuted         = false
-        state           = .disconnected
-        currentRoom     = "Lobby"
+        connection       = nil
+        audioConnection  = nil
+        voiceEnabled     = false
+        isMuted          = false
+        state            = .disconnected
+        currentRoom      = "Lobby"
         currentRoomUsers = []
-        status          = "Desconectado"
+        status           = "Desconectado"
         if shouldAppend { appendNotice("Conexao encerrada.") }
     }
 
@@ -153,14 +160,34 @@ final class ChatViewModel: ObservableObject {
             status = "Conectado em \(host):\(port)"
             appendNotice("Conectado.")
             sendLine(nick)
+            startSyncTimer()
         case .failed(let e):
+            syncTimer?.invalidate()
+            syncTimer = nil
             state  = .disconnected
             status = "Falha: \(e.localizedDescription)"
             appendNotice("Falha na conexao: \(e.localizedDescription)")
         case .cancelled:
+            syncTimer?.invalidate()
+            syncTimer = nil
             state  = .disconnected
         default:
             break
+        }
+    }
+
+    /// Inicia um timer que atualiza a lista de usuários e salas a cada 7 segundos.
+    /// Isso garante que o painel lateral fique correto mesmo quando um aviso de
+    /// desconexão do servidor é perdido (ex.: queda de rede abrupta no par).
+    private func startSyncTimer() {
+        syncTimer?.invalidate()
+        syncTimer = Timer.scheduledTimer(withTimeInterval: 7.0, repeats: true) { [weak self] _ in
+            // Timer callbacks não rodam no MainActor; despacha explicitamente.
+            Task { @MainActor [weak self] in
+                guard let self, self.canSend else { return }
+                self.listRooms()
+                self.listUsers()
+            }
         }
     }
 

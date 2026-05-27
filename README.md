@@ -1,150 +1,257 @@
+<div align="center">
+
+<img src="apps/macos/KelpsChatMac/Resources/Assets/KelpsChatIcon.png" width="120" alt="KelpsChat icon"/>
+
 # KelpsChat
 
-MVP de chat cliente/servidor em C para a disciplina Programacao de Software Basico em C.
+**Chat cliente/servidor multiplataforma com salas de voz em tempo real**
 
-O projeto implementa:
+[![Versão](https://img.shields.io/badge/versão-1.0-blue)](#)
+[![Plataformas](https://img.shields.io/badge/plataformas-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)](#download)
+[![Licença](https://img.shields.io/badge/licença-MIT-green)](#)
 
-- servidor TCP em C;
-- multiplos clientes simultaneos;
-- uma thread por cliente conectado;
-- nickname por cliente;
-- salas de texto isoladas;
-- broadcast das mensagens apenas para usuarios da mesma sala;
-- comando `/sair`;
-- infraestrutura UDP para voz em tempo real por sala;
-- camada de compatibilidade para Linux, macOS e Windows;
-- Docker para executar o servidor;
-- app nativo macOS em Swift, versao 1.0.
+</div>
 
-## Estrutura
+---
 
-```text
-src/
-  common/    Codigo compartilhado de rede, threads e protocolo
-  server/    Servidor TCP multi-cliente
-  client/    Cliente terminal
-apps/
-  macos/     App nativo macOS em Swift
-docs/        Documentacao tecnica inicial
-```
+## Visão geral
 
-## Compilar no macOS ou Linux
+O KelpsChat é um sistema de chat cliente/servidor implementado inteiramente em **C padrão (C11)**, com suporte a múltiplos clientes simultâneos, salas de texto independentes e **voz em tempo real via UDP** — tudo com uma única porta para TCP e UDP (padrão: 5555).
+
+O projeto inclui também um **app nativo para macOS** em Swift/SwiftUI com visual inspirado no Discord e TeamSpeak.
+
+### Funcionalidades
+
+| Recurso | Descrição |
+|---|---|
+| **Chat em tempo real** | Mensagens de texto entre todos os clientes de uma sala |
+| **Salas independentes** | Criação e troca de salas via comandos; até 16 salas simultâneas |
+| **Voz em tempo real** | Captura e reprodução de áudio PCM via UDP por sala (app macOS) |
+| **Múltiplos clientes** | Até 32 clientes conectados simultaneamente |
+| **Multiplataforma** | Servidor e cliente de terminal rodam em macOS, Linux e Windows |
+| **TCP Keepalive** | Detecção automática de clientes desconectados (≤ 30 s) |
+| **App nativo macOS** | Interface SwiftUI com sidebar de salas, painel de membros e botões de voz/mudo |
+
+---
+
+## Download
+
+> **Não quer compilar?** Baixe os binários prontos da [**Página de Releases**](../../releases/latest).
+
+| Plataforma | Arquivo |
+|---|---|
+| 🍎 **macOS** — App nativo (Intel + Apple Silicon) | `KelpsChat-macos-app.zip` |
+| 🍎 **macOS** — Terminal CLI (Intel + Apple Silicon) | `kelpschat-cli-macos-universal.zip` |
+| 🐧 **Linux** — x86\_64 | `kelpschat-cli-linux-x64.zip` |
+| 🐧 **Linux** — ARM64 (Raspberry Pi 4/5, servidores ARM) | `kelpschat-cli-linux-arm64.zip` |
+| 🪟 **Windows** — x64 | `kelpschat-cli-windows-x64.zip` |
+
+---
+
+## Início rápido
+
+### 1 — Iniciar o servidor
+
+**macOS / Linux** (após descompactar o arquivo CLI):
 
 ```sh
-make
+chmod +x kelpschat-server
+./kelpschat-server
+# ou em outra porta:
+./kelpschat-server 8080
 ```
 
-Executar servidor:
-
-```sh
-./build/server 5555
-```
-
-Executar cliente em outro terminal:
-
-```sh
-./build/client 127.0.0.1 5555
-```
-
-Ou execute sem argumentos para o cliente perguntar o IP/host e usar a porta padrao `5555`:
-
-```sh
-./build/client
-```
-
-## Compilar no Windows
-
-Com MinGW:
+**Windows** (Prompt de Comando ou PowerShell):
 
 ```bat
-gcc -std=c11 -Wall -Wextra -Isrc/common src/client/main.c src/common/net.c src/common/thread.c src/common/protocol.c -lws2_32 -o client.exe
+kelpschat-server.exe
 ```
 
-Depois:
-
-```bat
-client.exe IP_DO_SERVIDOR 5555
-```
-
-Ou:
-
-```bat
-client.exe
-```
-
-Nesse modo, o cliente pergunta o IP/host do servidor e usa a porta `5555`.
-
-## Rodar o servidor com Docker
+**Docker** (já incluso no repositório):
 
 ```sh
 docker compose up --build
 ```
 
-O servidor ficara disponivel na porta `5555` para TCP texto e UDP voz.
+O servidor ficará disponível na porta `5555` (TCP para texto + UDP para voz).
 
-## App nativo macOS
+---
 
-O app macOS fica em `apps/macos/KelpsChatMac` e usa SwiftUI + Network.framework.
+### 2 — Conectar um cliente de terminal
 
-Design atual:
+**macOS / Linux:**
 
-- interface escura com materiais translúcidos no estilo KGet;
-- sidebar nativa/elastica, sem moldura interna falsa;
-- detalhe principal redimensionavel ocupando a janela toda;
-- identidade visual inspirada na Kelps Inc;
-- ícone próprio em `apps/macos/KelpsChatMac/Resources/Assets/KelpsChatIcon.png`;
-- app icon gerado em `build/macos/KelpsChat.app/Contents/Resources/KelpsChat.icns`;
-- visual direcionado para uma mistura de Discord/TeamSpeak com acabamento macOS.
+```sh
+chmod +x kelpschat-client
+./kelpschat-client 127.0.0.1
+```
 
-Compilar o app:
+**Windows:**
+
+```bat
+kelpschat-client.exe 127.0.0.1
+```
+
+Ou execute sem argumentos para o cliente perguntar o IP:
+
+```sh
+./kelpschat-client
+```
+
+---
+
+### 3 — App nativo macOS
+
+1. Descompacte `KelpsChat-macos-app.zip`
+2. Arraste `KelpsChat.app` para a pasta **Aplicativos**
+3. Abra o app — se aparecer aviso de segurança, vá em **Ajustes → Privacidade e Segurança → Abrir assim mesmo**
+4. Informe o IP do servidor, escolha um nickname e clique em **Conectar**
+5. Para ativar a voz, clique no ícone de microfone na barra inferior
+
+---
+
+## Comandos disponíveis
+
+Digite diretamente no cliente de terminal ou na caixa de mensagem do app:
+
+| Comando | Descrição |
+|---|---|
+| `mensagem` | Envia mensagem para todos na sala atual |
+| `/ajuda` | Lista todos os comandos |
+| `/salas` | Lista as salas com contagem de usuários |
+| `/criar <nome>` | Cria uma nova sala e entra nela |
+| `/entrar <nome>` | Entra em uma sala existente |
+| `/sair-sala` | Volta para o Lobby |
+| `/usuarios` | Lista os usuários da sala atual |
+| `/onde` | Mostra em qual sala você está |
+| `/voz on` | Ativa registro de voz UDP (necessário para o app macOS) |
+| `/sair` | Encerra a conexão |
+
+---
+
+## Compilar do código-fonte
+
+### Pré-requisitos
+
+| Plataforma | Ferramenta |
+|---|---|
+| macOS / Linux | `gcc` ou `clang`, `make`, `pthread` |
+| Windows | MinGW-w64 (`x86_64-w64-mingw32-gcc`) |
+| Docker | Docker Engine ou OrbStack |
+
+### macOS / Linux
+
+```sh
+git clone https://github.com/Kelps-inc/Kelps-Chat.git
+cd Kelps-Chat
+make
+```
+
+Saída: `build/server` e `build/client`.
+
+### App nativo macOS
+
+Requer **Xcode Command Line Tools** (`xcode-select --install`):
 
 ```sh
 make macos-app
-```
-
-Ou:
-
-```sh
+# ou
 ./scripts/build_macos_app.sh
 ```
 
-O bundle gerado fica em:
+Bundle gerado em `build/macos/KelpsChat.app`.
 
-```text
-build/macos/KelpsChat.app
+### Windows (MinGW)
+
+```bat
+gcc -std=c11 -Wall -O2 -Isrc/common ^
+  src/server/main.c src/server/server.c ^
+  src/common/net.c src/common/thread.c src/common/protocol.c ^
+  -lws2_32 -o server.exe
+
+gcc -std=c11 -Wall -O2 -Isrc/common ^
+  src/client/main.c ^
+  src/common/net.c src/common/thread.c src/common/protocol.c ^
+  -lws2_32 -o client.exe
 ```
 
-Fluxo recomendado:
+---
 
-1. Rode o servidor com Docker.
-2. Abra o `KelpsChat.app`.
-3. Informe o IP/host do servidor.
-4. Informe o nickname.
-5. Clique em conectar.
+## Arquitetura
 
-O app 1.0 suporta texto, comandos de salas e registro inicial de voz UDP. Captura e reproducao real de audio entram na proxima etapa.
+```
+KelpsChat
+├── src/
+│   ├── common/          Código compartilhado (rede, threads, protocolo)
+│   │   ├── net.c/h      Abstração TCP/UDP — POSIX e Winsock2
+│   │   ├── thread.c/h   Abstração de threads/mutex — pthreads e WinAPI
+│   │   └── protocol.c/h Constantes e formatação de mensagens
+│   ├── server/          Servidor multi-cliente
+│   │   ├── server.c     Lógica principal: accept loop, threads por cliente
+│   │   └── main.c       Ponto de entrada
+│   └── client/          Cliente de terminal
+│       └── main.c       Loop stdin/stdout com thread receptora
+├── apps/
+│   └── macos/
+│       └── KelpsChatMac/    App nativo Swift/SwiftUI
+│           ├── ChatClient.swift   ViewModel + lógica de rede (NWConnection)
+│           ├── VoiceEngine.swift  Captura/reprodução AVAudioEngine (UDP)
+│           └── ContentView.swift  Interface SwiftUI
+├── docker-compose.yml
+├── Dockerfile
+└── Makefile
+```
 
-Nota de estabilidade: o app usa um layout SwiftUI manual com sidebar fixa para evitar crashes de Auto Layout observados com `NavigationSplitView` em macOS 26.x.
+### Fluxo de conexão
 
-## Comandos do cliente
+```
+Cliente TCP ──────────────────────────────────► Servidor
+  1. Conecta na porta 5555 (TCP)
+  2. Envia nickname
+  3. Entra no Lobby
+  4. Envia mensagens / comandos
+  5. Ctrl+C ou /sair → FIN enviado → servidor anuncia saída
 
-- Digite mensagens normalmente para enviar ao chat.
-- Use `/ajuda` para listar comandos.
-- Use `/salas` para listar salas.
-- Use `/criar nome` para criar uma sala e entrar nela.
-- Use `/entrar nome` para entrar em uma sala.
-- Use `/sair-sala` para voltar ao Lobby.
-- Use `/usuarios` para listar usuarios da sala atual.
-- Use `/onde` para ver a sala atual.
-- Use `/voz on` para ver as instrucoes de registro UDP de voz para futuros frontends.
-- Use `/sair` para encerrar a conexao.
+Cliente UDP (voz) ────────────────────────────► Servidor UDP (porta 5555)
+  1. Envia "KCVOICE <nick>" para registrar endpoint
+  2. Envia pacotes PCM 16-bit, 16 kHz, mono, 320 amostras (20 ms)
+  3. Servidor retransmite para todos na mesma sala com voz ativa
+```
 
-## Proximas evolucoes
+### Protocolo de texto
 
-- mensagens privadas;
-- persistencia de historico;
-- cliente grafico em Python;
-- evolucao do app nativo macOS;
-- captura/reproducao de audio no cliente;
-- compressao de audio com Opus;
-- frontend desktop em Python ou Electron.
+```
+Mensagem de chat   : [sala] nick: texto\n
+Aviso do servidor  : [servidor] texto\n
+Comando do cliente : /comando [argumento]\n
+```
+
+---
+
+## Rodar com Docker
+
+```sh
+docker compose up --build
+```
+
+O servidor já inclui suporte a TCP e UDP na mesma porta. Ao usar Docker no macOS (OrbStack / Docker Desktop), o servidor fica acessível em `127.0.0.1:5555`.
+
+---
+
+## Estrutura do protocolo UDP de voz
+
+| Campo | Valor |
+|---|---|
+| Codec | PCM 16-bit com sinal, little-endian |
+| Sample rate | 16.000 Hz |
+| Canais | 1 (mono) |
+| Tamanho do pacote | 320 amostras = 640 bytes = 20 ms |
+| VAD | RMS > 0,004 (silêncio descartado) |
+| Registro | Datagrama `KCVOICE <nick>` na porta UDP 5555 |
+
+---
+
+## Disciplina
+
+Projeto desenvolvido para a disciplina **ARA0363 – Programação de Software Básico em C**  
+Estácio do Amazonas — Prof. Fabio Brasil
