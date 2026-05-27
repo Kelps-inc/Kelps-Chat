@@ -1,0 +1,6 @@
+services:
+  kelpschat-server:
+    build: .
+    container_name: kelpschat-server
+    ports:
+      - "5555:5555"
