@@ -1310,7 +1310,13 @@ class KelpsChatWindow(QMainWindow):
             self._save_dm(sender, sender, body)
             if self.active_dm != sender:
                 self.unread_dms.add(sender)
-            if self.active_dm == sender:
+                # Aviso visível no chat atual para que o receptor não perca a mensagem
+                notice = Message(text=f"📩 {sender} → {body}", is_notice=True,
+                                 room=self.current_room)
+                self._append_room(notice)
+                if self.active_dm is None:
+                    self._add_msg_widget(notice)
+            else:
                 self._refresh_messages()
             self._refresh_sidebar()
             return

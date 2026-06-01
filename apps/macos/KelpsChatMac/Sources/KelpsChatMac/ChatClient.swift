@@ -432,7 +432,7 @@ final class ChatViewModel: ObservableObject {
             return
         }
 
-        // ── Mensagem privada → painel DM ───────────────────────────────────
+        // ── Mensagem privada → painel DM + aviso no chat ──────────────────
         if line.hasPrefix("[privado] ") {
             let sender = extractPrivateSender(line)
             let body   = extractPrivateBody(line)
@@ -442,8 +442,18 @@ final class ChatViewModel: ObservableObject {
             let msg = makeDMMessage(text: body, sender: sender, isLocal: false)
             appendToDM(partner: sender, msg: msg)
             saveDMMessage(partner: sender, sender: sender, body: body)
-            if activeDM != sender { unreadDMs.insert(sender) }
-            fireNotification(title: "Mensagem direta de \(sender)", body: body)
+            if activeDM != sender {
+                unreadDMs.insert(sender)
+                // Mostra aviso no chat atual para que o receptor veja imediatamente
+                appendToRoom(currentRoom, ChatMessage(
+                    text: "📩 \(sender) → \(body)",
+                    isLocal: false, isNotice: true,
+                    isHistory: false, isDirect: false, isSeparator: false, sender: ""
+                ))
+            } else {
+                // Já está no painel DM — só atualiza a lista
+            }
+            fireNotification(title: "📩 Mensagem direta de \(sender)", body: body)
             return
         }
 
