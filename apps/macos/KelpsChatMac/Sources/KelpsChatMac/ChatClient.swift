@@ -11,7 +11,6 @@ final class ChatViewModel: ObservableObject {
     @Published var nickname = ""
     @Published var roomName = ""
 
-    // Campo de entrada com disparo automático do indicador de digitação
     @Published var input = "" {
         didSet {
             if !input.isEmpty && input != oldValue && canSend {
@@ -24,11 +23,8 @@ final class ChatViewModel: ObservableObject {
     @Published var state: ConnectionState = .disconnected
     @Published var status = "Informe o IP do servidor e seu nickname."
 
-    // ── Chat ─────────────────────────────────────────────────────────────────
-    /// Mensagens da sala atualmente visível (refletido de roomMessages).
+    // ── Room chat ────────────────────────────────────────────────────────────
     @Published var messages: [ChatMessage] = []
-
-    /// Histórico por sala — preservado ao trocar de canal.
     private var roomMessages: [String: [ChatMessage]] = [:]
 
     // ── Rooms / users ────────────────────────────────────────────────────────
@@ -37,12 +33,18 @@ final class ChatViewModel: ObservableObject {
     @Published var currentRoom:      String         = "Lobby"
     @Published var currentRoomUsers: [String]       = []
 
+    // ── DM conversations ─────────────────────────────────────────────────────
+    @Published var dmConversations: [String: [ChatMessage]] = [:]
+    @Published var activeDM:        String?     = nil
+    @Published var unreadDMs:       Set<String> = []
+
+    var activeDMMessages: [ChatMessage] { activeDM.flatMap { dmConversations[$0] } ?? [] }
+    var sortedDMPartners: [String]      { dmConversations.keys.sorted() }
+
     // ── Voice ────────────────────────────────────────────────────────────────
     @Published var voiceEnabled  = false
     @Published var isMuted       = false
     @Published var voiceUsers: [String] = []
-
-    /// Nick de cada usuário que está falando agora.
     @Published var speakingUsers: Set<String> = []
 
     // ── Typing indicator ─────────────────────────────────────────────────────
@@ -56,15 +58,10 @@ final class ChatViewModel: ObservableObject {
     private var audioConnection: NWConnection?
     private let voice = VoiceEngine()
 
-    private var speakingTimers:  [String: Timer] = [:]
-    private var syncTimer:       Timer?
-
-    // Indicador de digitação — timers de expiração por usuário
-    private var typingTimers:    [String: Timer] = [:]
-    // Rate-limita o envio de /digitando ao servidor
-    private var lastTypingSent:  Date = .distantPast
-
-    // Controle de histórico — liga/desliga entre os marcadores do servidor
+    private var speakingTimers: [String: Timer] = [:]
+    private var syncTimer:      Timer?
+    private var typingTimers:   [String: Timer] = [:]
+    private var lastTypingSent: Date = .distantPast
     private var isReceivingHistory = false
 
     // MARK: - Connection
@@ -89,36 +86,111 @@ final class ChatViewModel: ObservableObject {
             using: .tcp
         )
         connection = conn
-
         conn.stateUpdateHandler = { [weak self] s in
             Task { @MainActor in self?.handleTCPState(s, nick: cleanNick) }
         }
-
         receiveLoop(on: conn)
         conn.start(queue: .global(qos: .userInitiated))
     }
 
     func disconnect(appendNotice shouldAppend: Bool = true) {
-        syncTimer?.invalidate()
-        syncTimer = nil
+        syncTimer?.invalidate(); syncTimer = nil
         voice.stop()
-        audioConnection?.cancel()
-        connection?.cancel()
-        connection       = nil
-        audioConnection  = nil
-        voiceEnabled     = false
-        isMuted          = false
-        voiceUsers       = []
-        state            = .disconnected
-        currentRoom      = "Lobby"
-        currentRoomUsers = []
-        status           = "Desconectado"
-        clearSpeakingState()
-        clearTypingState()
+        audioConnection?.cancel(); connection?.cancel()
+        connection = nil; audioConnection = nil
+        voiceEnabled = false; isMuted = false
+        voiceUsers = []; state = .disconnected
+        currentRoom = "Lobby"; currentRoomUsers = []
+        status = "Desconectado"
+        clearSpeakingState(); clearTypingState()
         isReceivingHistory = false
-        messages     = []
-        roomMessages = [:]
+        messages = []; roomMessages = [:]
+        activeDM = nil
+        // dmConversations and unreadDMs are kept — file-backed, survive reconnect
         if shouldAppend { appendNotice("Conexao encerrada.") }
+    }
+
+    // MARK: - DM
+
+    func openDM(with partner: String) {
+        if dmConversations[partner] == nil {
+            dmConversations[partner] = loadDMHistory(partner: partner)
+        }
+        activeDM = partner
+        unreadDMs.remove(partner)
+    }
+
+    func closeDM() { activeDM = nil }
+
+    func sendDMInput() {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, let partner = activeDM, canSend else { return }
+        input = ""
+        sendLine("/msg \(partner) \(text)")
+        let msg = makeDMMessage(text: text, sender: nickname, isLocal: true)
+        appendToDM(partner: partner, msg: msg)
+        saveDMMessage(partner: partner, sender: nickname, body: text)
+    }
+
+    private func appendToDM(partner: String, msg: ChatMessage) {
+        if dmConversations[partner] == nil { dmConversations[partner] = [] }
+        dmConversations[partner]!.append(msg)
+    }
+
+    private func makeDMMessage(text: String, sender: String, isLocal: Bool,
+                                isHistory: Bool = false) -> ChatMessage {
+        ChatMessage(text: text, isLocal: isLocal, isNotice: false,
+                    isHistory: isHistory, isDirect: true, isSeparator: false, sender: sender)
+    }
+
+    // MARK: - DM persistence
+
+    private var dmBaseDir: URL {
+        let appSupport = FileManager.default.urls(
+            for: .applicationSupportDirectory, in: .userDomainMask
+        ).first ?? FileManager.default.temporaryDirectory
+        let safeHost = host
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: ":", with: "_")
+            .replacingOccurrences(of: "/", with: "_")
+        let dir = appSupport.appendingPathComponent("KelpsChat/dms/\(safeHost)")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func dmFile(partner: String) -> URL {
+        dmBaseDir.appendingPathComponent("\(partner).log")
+    }
+
+    private func saveDMMessage(partner: String, sender: String, body: String) {
+        let line = "\(sender): \(body)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        let file = dmFile(partner: partner)
+        if let handle = try? FileHandle(forWritingTo: file) {
+            handle.seekToEndOfFile()
+            handle.write(data)
+            try? handle.close()
+        } else {
+            try? data.write(to: file)
+        }
+    }
+
+    private func loadDMHistory(partner: String) -> [ChatMessage] {
+        let file = dmFile(partner: partner)
+        guard let content = try? String(contentsOf: file, encoding: .utf8) else { return [] }
+        let rawLines = content.components(separatedBy: "\n").filter { !$0.isEmpty }
+        guard !rawLines.isEmpty else { return [] }
+        var msgs: [ChatMessage] = [.separator("Histórico")]
+        for line in rawLines {
+            if let idx = line.firstIndex(of: ":") {
+                let sender = String(line[..<idx]).trimmingCharacters(in: .whitespaces)
+                let body   = String(line[line.index(after: idx)...]).trimmingCharacters(in: .whitespaces)
+                msgs.append(makeDMMessage(text: body, sender: sender,
+                                          isLocal: sender == nickname, isHistory: true))
+            }
+        }
+        msgs.append(.separator("Hoje"))
+        return msgs
     }
 
     // MARK: - Speaking state
@@ -151,7 +223,6 @@ final class ChatViewModel: ObservableObject {
 
     private func sendTypingIndicator() {
         let now = Date()
-        // Envia /digitando no máximo uma vez a cada 2 segundos
         guard now.timeIntervalSince(lastTypingSent) > 2.0 else { return }
         lastTypingSent = now
         sendLine("/digitando")
@@ -160,7 +231,6 @@ final class ChatViewModel: ObservableObject {
     private func addTypingUser(_ nick: String) {
         typingTimers[nick]?.invalidate()
         if !typingUsers.contains(nick) { typingUsers.append(nick) }
-        // Remove após 3 segundos sem novo /digitando
         typingTimers[nick] = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.typingUsers.removeAll { $0 == nick }
@@ -188,11 +258,8 @@ final class ChatViewModel: ObservableObject {
         content.title = title
         content.body  = body
         content.sound = .default
-        let req = UNNotificationRequest(
-            identifier: UUID().uuidString,
-            content: content,
-            trigger: nil
-        )
+        let req = UNNotificationRequest(identifier: UUID().uuidString,
+                                        content: content, trigger: nil)
         UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
     }
 
@@ -202,16 +269,31 @@ final class ChatViewModel: ObservableObject {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         input = ""
-
         if text == "/sair" { sendLine(text); disconnect(); return }
 
-        sendLine(text)
+        // Route /msg /pm /privado to DM panel
+        let parts = text.split(separator: " ", maxSplits: 2).map(String.init)
+        if parts.count >= 3 {
+            let cmd = parts[0].lowercased()
+            if ["/msg", "/pm", "/privado"].contains(cmd) {
+                let partner = parts[1]
+                let body    = parts[2]
+                sendLine(text)
+                if dmConversations[partner] == nil {
+                    dmConversations[partner] = loadDMHistory(partner: partner)
+                }
+                let msg = makeDMMessage(text: body, sender: nickname, isLocal: true)
+                appendToDM(partner: partner, msg: msg)
+                saveDMMessage(partner: partner, sender: nickname, body: body)
+                return
+            }
+        }
 
+        sendLine(text)
         if !text.hasPrefix("/") {
             appendToRoom(currentRoom, ChatMessage(
                 text: text, isLocal: true, isNotice: false,
-                isHistory: false, isDirect: false, isSeparator: false,
-                sender: nickname
+                isHistory: false, isDirect: false, isSeparator: false, sender: nickname
             ))
             typingUsers.removeAll { $0 == nickname }
         }
@@ -252,10 +334,8 @@ final class ChatViewModel: ObservableObject {
         if voiceEnabled {
             voice.stop()
             sendLine("/voz off")
-            audioConnection?.cancel()
-            audioConnection = nil
-            voiceEnabled    = false
-            voiceUsers.removeAll()
+            audioConnection?.cancel(); audioConnection = nil
+            voiceEnabled = false; voiceUsers = []
             clearSpeakingState()
             appendNotice("Voz desligada.")
         } else {
@@ -282,15 +362,13 @@ final class ChatViewModel: ObservableObject {
             sendLine(nick)
             startSyncTimer()
         case .failed(let e):
-            syncTimer?.invalidate()
-            syncTimer = nil
+            syncTimer?.invalidate(); syncTimer = nil
             state  = .disconnected
             status = "Falha: \(e.localizedDescription)"
             appendNotice("Falha na conexao: \(e.localizedDescription)")
         case .cancelled:
-            syncTimer?.invalidate()
-            syncTimer = nil
-            state  = .disconnected
+            syncTimer?.invalidate(); syncTimer = nil
+            state = .disconnected
         default:
             break
         }
@@ -334,10 +412,9 @@ final class ChatViewModel: ObservableObject {
 
     private func processLine(_ line: String) {
 
-        // ── Histórico: marcadores de início e fim ───────────────────────────
+        // ── Histórico: marcadores ──────────────────────────────────────────
         if line == "[servidor] --- Historico da sala ---" {
-            isReceivingHistory = true
-            return
+            isReceivingHistory = true; return
         }
         if line == "[servidor] --- Fim do historico ---" {
             isReceivingHistory = false
@@ -347,50 +424,42 @@ final class ChatViewModel: ObservableObject {
             return
         }
 
-        // ── Indicador de digitação ──────────────────────────────────────────
+        // ── Indicador de digitação ─────────────────────────────────────────
         if line.hasPrefix("[servidor] Digitando:") {
             let nick = String(line.dropFirst("[servidor] Digitando:".count))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !nick.isEmpty && nick != nickname {
-                addTypingUser(nick)
-            }
+            if !nick.isEmpty && nick != nickname { addTypingUser(nick) }
             return
         }
 
-        // ── Mensagem privada ────────────────────────────────────────────────
+        // ── Mensagem privada → painel DM ───────────────────────────────────
         if line.hasPrefix("[privado] ") {
             let sender = extractPrivateSender(line)
-            appendToRoom(currentRoom, ChatMessage(
-                text: line, isLocal: false, isNotice: false,
-                isHistory: false, isDirect: true, isSeparator: false,
-                sender: sender
-            ))
-            fireNotification(
-                title: "Mensagem privada de \(sender)",
-                body: extractPrivateBody(line)
-            )
+            let body   = extractPrivateBody(line)
+            if dmConversations[sender] == nil {
+                dmConversations[sender] = loadDMHistory(partner: sender)
+            }
+            let msg = makeDMMessage(text: body, sender: sender, isLocal: false)
+            appendToDM(partner: sender, msg: msg)
+            saveDMMessage(partner: sender, sender: sender, body: body)
+            if activeDM != sender { unreadDMs.insert(sender) }
+            fireNotification(title: "Mensagem direta de \(sender)", body: body)
             return
         }
 
-        // ── Rooms list ──────────────────────────────────────────────────────
-        if line.hasPrefix("[servidor] Salas: ") {
-            parseRoomsList(line)
-            return
-        }
+        // ── Suprimir confirmação de envio de DM ───────────────────────────
+        if line.hasPrefix("[servidor] Privado enviado para ") { return }
 
-        // ── Users list ──────────────────────────────────────────────────────
-        if line.hasPrefix("[servidor] Usuarios em ") {
-            parseUsersList(line)
-            return
-        }
+        // ── Rooms list ────────────────────────────────────────────────────
+        if line.hasPrefix("[servidor] Salas: ") { parseRoomsList(line); return }
 
-        // ── Voice participants list ─────────────────────────────────────────
-        if line.hasPrefix("[servidor] Voz em ") {
-            parseVoiceUsersList(line)
-            return
-        }
+        // ── Users list ────────────────────────────────────────────────────
+        if line.hasPrefix("[servidor] Usuarios em ") { parseUsersList(line); return }
 
-        // ── Room join ───────────────────────────────────────────────────────
+        // ── Voice participants list ────────────────────────────────────────
+        if line.hasPrefix("[servidor] Voz em ") { parseVoiceUsersList(line); return }
+
+        // ── Room join ─────────────────────────────────────────────────────
         if line.hasPrefix("[servidor] Voce entrou na sala ") {
             let room = line
                 .replacingOccurrences(of: "[servidor] Voce entrou na sala ", with: "")
@@ -399,29 +468,22 @@ final class ChatViewModel: ObservableObject {
         } else if line.hasPrefix("[servidor] Sala criada: ") {
             let roomPart = line
                 .replacingOccurrences(of: "[servidor] Sala criada: ", with: "")
-                .components(separatedBy: ".")
-                .first ?? ""
+                .components(separatedBy: ".").first ?? ""
             didEnterRoom(roomPart)
         } else if line.hasPrefix("[servidor] Voce voltou para o Lobby") ||
                   line.hasPrefix("[servidor] Voce ja esta no Lobby") {
             didEnterRoom("Lobby")
         }
 
-        // ── Welcome into lobby (first join) ─────────────────────────────────
         if line == "[servidor] Voce entrou no Lobby. Use /ajuda para ver comandos." {
-            currentRoom = "Lobby"
-            currentRoomUsers = []
-            autoRefresh()
+            currentRoom = "Lobby"; currentRoomUsers = []; autoRefresh()
         }
 
-        // ── Peer join/leave notices ──────────────────────────────────────────
         updateUsersFromNotice(line)
         updateVoiceUsersFromNotice(line)
 
-        // ── Suprimir mensagens internas de mecânica ─────────────────────────
         if line.hasPrefix("[servidor] Voz pronta no UDP") { return }
 
-        // ── Exibe a linha no chat ────────────────────────────────────────────
         appendRemote(line)
     }
 
@@ -433,7 +495,6 @@ final class ChatViewModel: ObservableObject {
         currentRoomUsers = []
         clearTypingState()
         isReceivingHistory = false
-        // Restaura as mensagens já vistas nessa sala (preservadas em roomMessages)
         messages = roomMessages[trimmed] ?? []
         autoRefresh()
     }
@@ -453,10 +514,10 @@ final class ChatViewModel: ObservableObject {
         let pairs: [(String, Int)] = raw
             .split(separator: " ")
             .compactMap { token -> (String, Int)? in
-                guard let openParen  = token.firstIndex(of: "("),
-                      let closeParen = token.firstIndex(of: ")") else { return nil }
-                let name  = String(token[..<openParen])
-                let count = Int(token[token.index(after: openParen)..<closeParen]) ?? 0
+                guard let op = token.firstIndex(of: "("),
+                      let cp = token.firstIndex(of: ")") else { return nil }
+                let name  = String(token[..<op])
+                let count = Int(token[token.index(after: op)..<cp]) ?? 0
                 return name.isEmpty ? nil : (name, count)
             }
         guard !pairs.isEmpty else { return }
@@ -466,25 +527,23 @@ final class ChatViewModel: ObservableObject {
     }
 
     private func parseUsersList(_ line: String) {
-        let afterPrefix = line.replacingOccurrences(of: "[servidor] Usuarios em ", with: "")
-        guard let colon = afterPrefix.firstIndex(of: ":") else { return }
-        let usersStr = String(afterPrefix[afterPrefix.index(after: colon)...])
+        let after = line.replacingOccurrences(of: "[servidor] Usuarios em ", with: "")
+        guard let colon = after.firstIndex(of: ":") else { return }
+        let usersStr = String(after[after.index(after: colon)...])
         currentRoomUsers = usersStr.split(separator: " ").map(String.init).filter { !$0.isEmpty }
     }
 
     private func parseVoiceUsersList(_ line: String) {
-        let afterPrefix = line.replacingOccurrences(of: "[servidor] Voz em ", with: "")
-        guard let colon = afterPrefix.firstIndex(of: ":") else { return }
-        let usersStr = String(afterPrefix[afterPrefix.index(after: colon)...])
+        let after = line.replacingOccurrences(of: "[servidor] Voz em ", with: "")
+        guard let colon = after.firstIndex(of: ":") else { return }
+        let usersStr = String(after[after.index(after: colon)...])
         voiceUsers = usersStr.split(separator: " ").map(String.init).filter { !$0.isEmpty }
     }
 
     private func updateUsersFromNotice(_ line: String) {
         if line.hasPrefix("[servidor] ") && line.hasSuffix(" entrou na sala.") {
             let nick = extractNick(from: line, suffix: " entrou na sala.")
-            if !nick.isEmpty && !currentRoomUsers.contains(nick) {
-                currentRoomUsers.append(nick)
-            }
+            if !nick.isEmpty && !currentRoomUsers.contains(nick) { currentRoomUsers.append(nick) }
             autoRefresh()
         } else if line.hasPrefix("[servidor] ") && line.hasSuffix(" entrou no Lobby.") {
             let nick = extractNick(from: line, suffix: " entrou no Lobby.")
@@ -495,17 +554,15 @@ final class ChatViewModel: ObservableObject {
         } else if line.hasPrefix("[servidor] ") && line.hasSuffix(" saiu da sala.") {
             let nick = extractNick(from: line, suffix: " saiu da sala.")
             currentRoomUsers.removeAll { $0 == nick }
-            voiceUsers.removeAll      { $0 == nick }
-            typingUsers.removeAll     { $0 == nick }
-            setSpeaking(nick, on: false)
-            autoRefresh()
+            voiceUsers.removeAll { $0 == nick }
+            typingUsers.removeAll { $0 == nick }
+            setSpeaking(nick, on: false); autoRefresh()
         } else if line.hasPrefix("[servidor] ") && line.hasSuffix(" saiu do chat.") {
             let nick = extractNick(from: line, suffix: " saiu do chat.")
             currentRoomUsers.removeAll { $0 == nick }
-            voiceUsers.removeAll      { $0 == nick }
-            typingUsers.removeAll     { $0 == nick }
-            setSpeaking(nick, on: false)
-            autoRefresh()
+            voiceUsers.removeAll { $0 == nick }
+            typingUsers.removeAll { $0 == nick }
+            setSpeaking(nick, on: false); autoRefresh()
         }
     }
 
@@ -521,8 +578,7 @@ final class ChatViewModel: ObservableObject {
     }
 
     private func extractNick(from line: String, suffix: String) -> String {
-        line
-            .replacingOccurrences(of: "[servidor] ", with: "")
+        line.replacingOccurrences(of: "[servidor] ", with: "")
             .replacingOccurrences(of: suffix, with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -552,18 +608,15 @@ final class ChatViewModel: ObservableObject {
             using: .udp
         )
         audioConnection = udp
-
         udp.stateUpdateHandler = { [weak self] s in
             Task { @MainActor in
                 guard let self, case .ready = s else { return }
                 let nick    = self.nickname.trimmingCharacters(in: .whitespacesAndNewlines)
                 let payload = Data("KCVOICE \(nick)".utf8)
                 udp.send(content: payload, completion: .contentProcessed { _ in })
-
                 self.voiceEnabled = true
                 if !self.voiceUsers.contains(nick) { self.voiceUsers.append(nick) }
                 self.appendNotice("Voz ativada – capturando audio em tempo real.")
-
                 self.voice.onSendPacket = { [weak self] data in
                     guard let self, !self.isMuted else { return }
                     self.sendAudioPacket(data)
@@ -578,7 +631,6 @@ final class ChatViewModel: ObservableObject {
                     if !self.voiceUsers.contains(nick) { self.voiceUsers.append(nick) }
                     self.setSpeaking(nick, on: true)
                 }
-
                 self.voice.start()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
                     self?.refreshVoiceUsers()
@@ -586,7 +638,6 @@ final class ChatViewModel: ObservableObject {
                 self.udpReceiveLoop(on: udp)
             }
         }
-
         udp.start(queue: .global(qos: .userInitiated))
     }
 
@@ -611,22 +662,17 @@ final class ChatViewModel: ObservableObject {
         var sender     = ""
         var targetRoom = currentRoom
 
-        // Parse "[Sala] nick: texto" para extrair sala e remetente
         if text.hasPrefix("[") && !text.hasPrefix("[servidor]") {
             if let bracket = text.firstIndex(of: "]"),
-               let colon  = text.firstIndex(of: ":"),
-               colon > bracket {
+               let colon  = text.firstIndex(of: ":"), colon > bracket {
                 let room = String(text[text.index(after: text.startIndex)..<bracket])
                 if !room.isEmpty { targetRoom = room }
                 let afterBracket = String(text[text.index(after: bracket)...])
-                sender = afterBracket
-                    .components(separatedBy: ":")
-                    .first?
-                    .trimmingCharacters(in: .whitespaces) ?? ""
+                sender = afterBracket.components(separatedBy: ":")
+                    .first?.trimmingCharacters(in: .whitespaces) ?? ""
             }
         }
 
-        // Remove remetente da lista de "está digitando" ao receber mensagem
         if !sender.isEmpty {
             typingUsers.removeAll { $0 == sender }
             typingTimers[sender]?.invalidate()
@@ -634,50 +680,34 @@ final class ChatViewModel: ObservableObject {
         }
 
         let isNotice = text.hasPrefix("[servidor]")
-
-        // Notificação para mensagens de terceiros quando app não está em foco
         if !isNotice && !sender.isEmpty && sender != nickname && !NSApp.isActive {
-            fireNotification(
-                title: "\(sender) em #\(targetRoom)",
-                body: extractMessageBody(text)
-            )
+            fireNotification(title: "\(sender) em #\(targetRoom)",
+                             body: extractMessageBody(text))
         }
 
         let msg = ChatMessage(
-            text:        text,
-            isLocal:     false,
-            isNotice:    isNotice,
-            isHistory:   isReceivingHistory,
-            isDirect:    false,
-            isSeparator: false,
-            sender:      sender
+            text: text, isLocal: false, isNotice: isNotice,
+            isHistory: isReceivingHistory, isDirect: false, isSeparator: false, sender: sender
         )
         appendToRoom(targetRoom, msg)
     }
 
     private func extractMessageBody(_ text: String) -> String {
-        // "[Room] nick: body" → "body"
         guard let bracket = text.firstIndex(of: "]") else { return text }
         let rest = String(text[text.index(after: bracket)...]).trimmingCharacters(in: .whitespaces)
         guard let colon = rest.firstIndex(of: ":") else { return rest }
         return String(rest[rest.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
     }
 
-    /// Adiciona uma mensagem ao histórico da `room`.
-    /// Só atualiza `messages` (a lista visível) se for a sala atual.
     private func appendToRoom(_ room: String, _ msg: ChatMessage) {
         if roomMessages[room] == nil { roomMessages[room] = [] }
         roomMessages[room]!.append(msg)
-        if room == currentRoom {
-            messages.append(msg)
-        }
+        if room == currentRoom { messages.append(msg) }
     }
 
     private func appendNotice(_ text: String) {
-        let msg = ChatMessage(
-            text: text, isLocal: false, isNotice: true,
-            isHistory: false, isDirect: false, isSeparator: false, sender: ""
-        )
+        let msg = ChatMessage(text: text, isLocal: false, isNotice: true,
+                              isHistory: false, isDirect: false, isSeparator: false, sender: "")
         appendToRoom(currentRoom, msg)
     }
 }
