@@ -270,9 +270,12 @@ final class ChatViewModel: ObservableObject {
     // MARK: - Notifications
 
     private func requestNotificationPermission() {
-        UNUserNotificationCenter.current().requestAuthorization(
-            options: [.alert, .sound, .badge]
-        ) { _, _ in }
+        // Usa a versão async para evitar que a callback seja chamada numa fila de
+        // background com isolamento @MainActor herdado — crash em Swift 6 runtime.
+        Task {
+            _ = try? await UNUserNotificationCenter.current()
+                .requestAuthorization(options: [.alert, .sound, .badge])
+        }
     }
 
     private func fireNotification(title: String, body: String) {
