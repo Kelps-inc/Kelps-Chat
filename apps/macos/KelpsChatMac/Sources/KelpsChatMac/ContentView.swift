@@ -27,11 +27,11 @@ struct ContentView: View {
 
                 // Área principal: sala ou DM
                 if let partner = chat.activeDM {
-                    let msgs = chat.dmConversations[partner] ?? []
-                    if msgs.isEmpty {
+                    // Usa activeDMMessages (@Published explícito) — sem depender de subscript de dicionário
+                    if chat.activeDMMessages.isEmpty {
                         EmptyDMView(partner: partner)
                     } else {
-                        DMMessageListView(messages: msgs, myNick: chat.nickname)
+                        DMMessageListView(messages: chat.activeDMMessages, myNick: chat.nickname)
                     }
                 } else {
                     if chat.messages.isEmpty {
@@ -146,7 +146,7 @@ private struct SidebarView: View {
                     voiceEnabled: chat.voiceEnabled,
                     isMuted: chat.isMuted,
                     speakingUsers: chat.speakingUsers,
-                    onSendDM: { nick in chat.openDM(with: nick) }
+                    onSendDM: { nick in chat.userOpenDM(with: nick) }
                 ) {
                     if room != chat.currentRoom {
                         chat.activeDM = nil
@@ -177,7 +177,7 @@ private struct SidebarView: View {
             .padding(.bottom, 3)
 
             ForEach(chat.sortedDMPartners, id: \.self) { partner in
-                DMSidebarRow(partner: partner)
+                DMSidebarRow(partner: partner, onOpen: { chat.userOpenDM(with: partner) })
             }
         }
         .padding(.horizontal, 8)
@@ -189,13 +189,14 @@ private struct SidebarView: View {
 private struct DMSidebarRow: View {
     @EnvironmentObject var chat: ChatViewModel
     let partner: String
+    var onOpen: (() -> Void)? = nil
     @State private var isHovered = false
 
     private var isActive: Bool  { chat.activeDM == partner }
     private var hasUnread: Bool { chat.unreadDMs.contains(partner) }
 
     var body: some View {
-        Button { chat.openDM(with: partner) } label: {
+        Button { onOpen?() ?? chat.userOpenDM(with: partner) } label: {
             HStack(spacing: 7) {
                 ZStack {
                     Circle()

@@ -1307,12 +1307,26 @@ class KelpsChatWindow(QMainWindow):
         # Incoming DM → abre painel automaticamente para o receptor
         if line.startswith("[privado] "):
             sender, body = parse_private(line)
+            if not sender:
+                return
             msg = Message(text=body, sender=sender, is_private=True)
             self._append_dm(sender, msg)
             self._save_dm(sender, sender, body)
-            self.unread_dms.discard(sender)
-            # Abre o painel DM com o remetente (garante que a msg apareça)
+            if self.active_dm != sender:
+                self.unread_dms.add(sender)
             self.open_dm(sender)
+            return
+
+        # Erros de DM → mostra no painel DM se estiver aberto
+        if self.active_dm and (
+            line.startswith("[servidor] Usuario nao encontrado") or
+            line.startswith("[servidor] Voce nao pode enviar mensagem privada") or
+            line.startswith("[servidor] Uso: /msg")
+        ):
+            err_text = line.replace("[servidor] ", "", 1)
+            err_msg = Message(text=err_text, sender="", is_notice=True)
+            self._append_dm(self.active_dm, err_msg)
+            self._refresh_messages()
             return
 
         # Room list

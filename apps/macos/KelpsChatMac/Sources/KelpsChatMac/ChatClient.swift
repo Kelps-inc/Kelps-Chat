@@ -34,12 +34,18 @@ final class ChatViewModel: ObservableObject {
     @Published var currentRoomUsers: [String]       = []
 
     // ── DM conversations ─────────────────────────────────────────────────────
-    @Published var dmConversations: [String: [ChatMessage]] = [:]
+    /// Histórico completo por parceiro. Não usado diretamente pela View — use activeDMMessages.
+    private var dmStore: [String: [ChatMessage]] = [:]
+
+    /// Lista visível de mensagens da DM ativa. @Published garante re-render imediato.
+    @Published var activeDMMessages: [ChatMessage] = []
     @Published var activeDM:        String?     = nil
     @Published var unreadDMs:       Set<String> = []
 
-    var activeDMMessages: [ChatMessage] { activeDM.flatMap { dmConversations[$0] } ?? [] }
-    var sortedDMPartners: [String]      { dmConversations.keys.sorted() }
+    var sortedDMPartners: [String] { dmStore.keys.sorted() }
+
+    // Compatibilidade com sidebar que lista parceiros
+    var dmConversations: [String: [ChatMessage]] { dmStore }
 
     // ── Voice ────────────────────────────────────────────────────────────────
     @Published var voiceEnabled  = false
@@ -113,14 +119,24 @@ final class ChatViewModel: ObservableObject {
     // MARK: - DM
 
     func openDM(with partner: String) {
-        if dmConversations[partner] == nil {
-            dmConversations[partner] = loadDMHistory(partner: partner)
+        if dmStore[partner] == nil {
+            dmStore[partner] = loadDMHistory(partner: partner)
         }
         activeDM = partner
         unreadDMs.remove(partner)
+        activeDMMessages = dmStore[partner] ?? []
     }
 
-    func closeDM() { activeDM = nil }
+    // Chamado pelo usuário clicando num parceiro no sidebar — limpa badge
+    func userOpenDM(with partner: String) {
+        unreadDMs.remove(partner)
+        openDM(with: partner)
+    }
+
+    func closeDM() {
+        activeDM = nil
+        activeDMMessages = []
+    }
 
     func sendDMInput() {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -133,14 +149,14 @@ final class ChatViewModel: ObservableObject {
     }
 
     private func appendToDM(partner: String, msg: ChatMessage) {
-        // Garante @Published dispara via reassignment explícito do dicionário
-        var updated = dmConversations
-        if updated[partner] == nil {
-            // Carrega histórico existente antes de adicionar nova mensagem
-            updated[partner] = loadDMHistory(partner: partner)
+        if dmStore[partner] == nil {
+            dmStore[partner] = loadDMHistory(partner: partner)
         }
-        updated[partner]!.append(msg)
-        dmConversations = updated
+        dmStore[partner]!.append(msg)
+        // Se a DM ativa é este parceiro, publica a nova lista diretamente
+        if activeDM == partner {
+            activeDMMessages = dmStore[partner]!
+        }
     }
 
     private func makeDMMessage(text: String, sender: String, isLocal: Bool,
@@ -437,23 +453,38 @@ final class ChatViewModel: ObservableObject {
             return
         }
 
-        // ── Mensagem privada → abre painel DM automaticamente ────────────
+        // ── Mensagem privada recebida ─────────────────────────────────────
         if line.hasPrefix("[privado] ") {
             let sender = extractPrivateSender(line)
             let body   = extractPrivateBody(line)
-            // 1. Adiciona ao histórico DM (appendToDM garante @Published dispara)
+            guard !sender.isEmpty else { return }
             let msg = makeDMMessage(text: body, sender: sender, isLocal: false)
             appendToDM(partner: sender, msg: msg)
             saveDMMessage(partner: sender, sender: sender, body: body)
-            // 2. Abre o painel DM automaticamente para o receptor
+            // Marca como não lida ANTES de abrir — openDM limpa se o parceiro já é o ativo
+            if activeDM != sender { unreadDMs.insert(sender) }
             openDM(with: sender)
-            // 3. Notificação nativa (útil se o app não estiver em foco)
-            fireNotification(title: "📩 Mensagem direta de \(sender)", body: body)
+            fireNotification(title: "Mensagem direta de \(sender)", body: body)
             return
         }
 
         // ── Suprimir confirmação de envio de DM ───────────────────────────
         if line.hasPrefix("[servidor] Privado enviado para ") { return }
+
+        // ── Erros de DM → mostra no painel DM se estiver aberto ──────────
+        if line.hasPrefix("[servidor] Usuario nao encontrado") ||
+           line.hasPrefix("[servidor] Voce nao pode enviar mensagem privada") ||
+           line.hasPrefix("[servidor] Uso: /msg") {
+            if activeDM != nil {
+                let errMsg = ChatMessage(
+                    text: line.replacingOccurrences(of: "[servidor] ", with: ""),
+                    isLocal: false, isNotice: true,
+                    isHistory: false, isDirect: false, isSeparator: false, sender: ""
+                )
+                activeDMMessages.append(errMsg)
+            }
+            return
+        }
 
         // ── Rooms list ────────────────────────────────────────────────────
         if line.hasPrefix("[servidor] Salas: ") { parseRoomsList(line); return }

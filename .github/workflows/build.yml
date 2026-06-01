@@ -1,0 +1,192 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  # ─── macOS: .app + .pkg + server + client ────────────────────────────────────
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build .app (Swift)
+        run: bash scripts/build_macos_app.sh
+
+      - name: Build C server + client (macOS)
+        run: make server client
+
+      - name: Create .pkg installer
+        run: |
+          pkgbuild \
+            --install-location /Applications \
+            --component build/macos/KelpsChat.app \
+            build/macos/KelpsChat-macOS.pkg
+
+      - name: Zip .app
+        run: |
+          cd build/macos
+          zip -r KelpsChat-macOS.zip KelpsChat.app
+
+      - name: Rename C binaries
+        run: |
+          cp build/server build/kelpschat-server-macos
+          cp build/client build/kelpschat-client-macos
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-builds
+          path: |
+            build/macos/KelpsChat-macOS.zip
+            build/macos/KelpsChat-macOS.pkg
+            build/kelpschat-server-macos
+            build/kelpschat-client-macos
+
+  # ─── Windows: GUI (PyInstaller) + server.exe + client.exe ────────────────────
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python dependencies
+        run: pip install -r apps/python/requirements.txt
+
+      - name: Build Python desktop app
+        run: python scripts/build_python_app.py
+
+      - name: Setup MSYS2 (GCC/MinGW)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc make
+
+      - name: Build C server + client (Windows)
+        shell: msys2 {0}
+        run: make server client
+
+      - name: Rename artifacts
+        run: |
+          Copy-Item dist\KelpsChat-Desktop.exe dist\KelpsChat-Desktop-Windows.exe
+          Copy-Item build\server.exe build\kelpschat-server-Windows.exe
+          Copy-Item build\client.exe build\kelpschat-client-Windows.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-builds
+          path: |
+            dist/KelpsChat-Desktop-Windows.exe
+            build/kelpschat-server-Windows.exe
+            build/kelpschat-client-Windows.exe
+
+  # ─── Linux: GUI (PyInstaller) + server + client ──────────────────────────────
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc make \
+            portaudio19-dev \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+            libxcb-randr0 libxcb-render-util0 libxcb-xinerama0 libxcb-xkb1 \
+            libxkbcommon-x11-0 libgl1 libegl1 libdbus-1-3 \
+            xvfb
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python dependencies
+        run: pip install -r apps/python/requirements.txt
+
+      - name: Build Python desktop app
+        run: |
+          export DISPLAY=:99
+          Xvfb :99 -screen 0 1024x768x24 &
+          sleep 2
+          python scripts/build_python_app.py
+
+      - name: Build C server + client (Linux)
+        run: make server client
+
+      - name: Rename artifacts
+        run: |
+          cp dist/KelpsChat-Desktop dist/KelpsChat-Desktop-Linux
+          cp build/server build/kelpschat-server-Linux
+          cp build/client build/kelpschat-client-Linux
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-builds
+          path: |
+            dist/KelpsChat-Desktop-Linux
+            build/kelpschat-server-Linux
+            build/kelpschat-client-Linux
+
+  # ─── Release: publica todos os binários no GitHub Releases ───────────────────
+  release:
+    needs: [build-macos, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-builds
+          path: release/
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-builds
+          path: release/
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-builds
+          path: release/
+
+      - name: Generate release notes
+        id: notes
+        run: |
+          SHA="${{ github.sha }}"
+          SHORT="${SHA:0:7}"
+          MSG="${{ github.event.head_commit.message }}"
+          echo "body=**Commit:** \`$SHORT\` — $MSG" >> "$GITHUB_OUTPUT"
+
+      - name: Publish release (rolling latest)
+        uses: ncipollo/release-action@v1
+        with:
+          tag: latest
+          name: "Latest Build"
+          body: |
+            ${{ steps.notes.outputs.body }}
+
+            ### Arquivos disponíveis
+
+            | Arquivo | Descrição |
+            |---|---|
+            | `KelpsChat-macOS.zip` | App macOS — extraia e arraste para /Applications |
+            | `KelpsChat-macOS.pkg` | Instalador macOS — duplo clique para instalar |
+            | `KelpsChat-Desktop-Windows.exe` | App desktop Windows (GUI) |
+            | `KelpsChat-Desktop-Linux` | App desktop Linux (GUI) |
+            | `kelpschat-server-*` | Servidor de chat (terminal) |
+            | `kelpschat-client-*` | Cliente de chat (terminal) |
+
+            > macOS: se o Gatekeeper bloquear, clique com botão direito → Abrir.
+          artifacts: "release/*"
+          allowUpdates: true
+          replacesArtifacts: true
+          makeLatest: true
