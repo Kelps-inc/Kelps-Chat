@@ -1235,7 +1235,7 @@ class KelpsChatWindow(QMainWindow):
             self._disconnect()
             return
 
-        # Route /msg /pm /privado typed in room to DM panel
+        # Route /msg /pm /privado typed in room → abre painel DM automaticamente
         parts = text.split(None, 2)
         if len(parts) >= 3 and parts[0].lower() in ("/msg", "/pm", "/privado"):
             partner = parts[1]
@@ -1245,6 +1245,8 @@ class KelpsChatWindow(QMainWindow):
                           is_local=True, is_private=True)
             self._append_dm(partner, msg)
             self._save_dm(partner, msg.sender, body)
+            # Abre o painel DM automaticamente para o remetente
+            self.open_dm(partner)
             return
 
         ok = self.transport.send_line(text)
@@ -1302,23 +1304,15 @@ class KelpsChatWindow(QMainWindow):
         if line.startswith("[servidor] Privado enviado para "):
             return
 
-        # Incoming DM
+        # Incoming DM → abre painel automaticamente para o receptor
         if line.startswith("[privado] "):
             sender, body = parse_private(line)
             msg = Message(text=body, sender=sender, is_private=True)
             self._append_dm(sender, msg)
             self._save_dm(sender, sender, body)
-            if self.active_dm != sender:
-                self.unread_dms.add(sender)
-                # Aviso visível no chat atual para que o receptor não perca a mensagem
-                notice = Message(text=f"📩 {sender} → {body}", is_notice=True,
-                                 room=self.current_room)
-                self._append_room(notice)
-                if self.active_dm is None:
-                    self._add_msg_widget(notice)
-            else:
-                self._refresh_messages()
-            self._refresh_sidebar()
+            self.unread_dms.discard(sender)
+            # Abre o painel DM com o remetente (garante que a msg apareça)
+            self.open_dm(sender)
             return
 
         # Room list

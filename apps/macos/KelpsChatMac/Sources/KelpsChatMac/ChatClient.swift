@@ -133,8 +133,14 @@ final class ChatViewModel: ObservableObject {
     }
 
     private func appendToDM(partner: String, msg: ChatMessage) {
-        if dmConversations[partner] == nil { dmConversations[partner] = [] }
-        dmConversations[partner]!.append(msg)
+        // Garante @Published dispara via reassignment explícito do dicionário
+        var updated = dmConversations
+        if updated[partner] == nil {
+            // Carrega histórico existente antes de adicionar nova mensagem
+            updated[partner] = loadDMHistory(partner: partner)
+        }
+        updated[partner]!.append(msg)
+        dmConversations = updated
     }
 
     private func makeDMMessage(text: String, sender: String, isLocal: Bool,
@@ -279,12 +285,11 @@ final class ChatViewModel: ObservableObject {
                 let partner = parts[1]
                 let body    = parts[2]
                 sendLine(text)
-                if dmConversations[partner] == nil {
-                    dmConversations[partner] = loadDMHistory(partner: partner)
-                }
                 let msg = makeDMMessage(text: body, sender: nickname, isLocal: true)
                 appendToDM(partner: partner, msg: msg)
                 saveDMMessage(partner: partner, sender: nickname, body: body)
+                // Abre o painel DM automaticamente para o remetente
+                openDM(with: partner)
                 return
             }
         }
@@ -432,27 +437,17 @@ final class ChatViewModel: ObservableObject {
             return
         }
 
-        // ── Mensagem privada → painel DM + aviso no chat ──────────────────
+        // ── Mensagem privada → abre painel DM automaticamente ────────────
         if line.hasPrefix("[privado] ") {
             let sender = extractPrivateSender(line)
             let body   = extractPrivateBody(line)
-            if dmConversations[sender] == nil {
-                dmConversations[sender] = loadDMHistory(partner: sender)
-            }
+            // 1. Adiciona ao histórico DM (appendToDM garante @Published dispara)
             let msg = makeDMMessage(text: body, sender: sender, isLocal: false)
             appendToDM(partner: sender, msg: msg)
             saveDMMessage(partner: sender, sender: sender, body: body)
-            if activeDM != sender {
-                unreadDMs.insert(sender)
-                // Mostra aviso no chat atual para que o receptor veja imediatamente
-                appendToRoom(currentRoom, ChatMessage(
-                    text: "📩 \(sender) → \(body)",
-                    isLocal: false, isNotice: true,
-                    isHistory: false, isDirect: false, isSeparator: false, sender: ""
-                ))
-            } else {
-                // Já está no painel DM — só atualiza a lista
-            }
+            // 2. Abre o painel DM automaticamente para o receptor
+            openDM(with: sender)
+            // 3. Notificação nativa (útil se o app não estiver em foco)
             fireNotification(title: "📩 Mensagem direta de \(sender)", body: body)
             return
         }
