@@ -25,6 +25,13 @@ Mensagem retransmitida pelo servidor:
 [Lobby] Kelps: Ola, turma!
 ```
 
+Mensagem privada:
+
+```text
+/msg Alice Ola, Alice!
+[privado] Kelps -> voce: Ola, Alice!
+```
+
 ## Salas
 
 Listar salas:

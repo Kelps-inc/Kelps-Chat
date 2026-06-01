@@ -108,6 +108,47 @@ Ou execute sem argumentos para o cliente perguntar o IP:
 4. Informe o IP do servidor, escolha um nickname e clique em **Conectar**
 5. Para ativar a voz, clique no ícone de microfone na barra inferior
 
+### 4 — App desktop Python (Windows / Linux)
+
+O projeto também inclui uma interface desktop em Python/PySide6, sem navegador
+e sem servidor web, com visual inspirado no app macOS: salas na lateral,
+perfil, comandos e suporte a voz UDP.
+
+Rodar em modo desenvolvimento:
+
+```sh
+python apps/python/kelpschat_desktop.py
+```
+
+Para suporte de voz e geração de executável, instale as dependências:
+
+```sh
+python -m pip install -r apps/python/requirements.txt
+```
+
+Gerar executável portátil para o sistema atual:
+
+```sh
+python scripts/build_python_app.py
+# ou, em Linux/macOS com make:
+make python-app
+```
+
+Saída esperada:
+
+| Sistema | Arquivo gerado |
+|---|---|
+| Windows | `dist/KelpsChat.exe` |
+| Linux | `dist/KelpsChat` |
+
+O executável já inclui a interface e as bibliotecas Python necessárias. O
+usuário final não precisa clonar o repositório nem instalar Python; basta abrir
+o executável e informar o IP/porta do servidor KelpsChat.
+
+> Observação: PyInstaller gera binários para o sistema em que está rodando. Para
+> criar o executável Linux, rode o build em Linux. Para criar o `.exe`, rode em
+> Windows.
+
 ---
 
 ## Comandos disponíveis
@@ -121,6 +162,7 @@ Digite diretamente no cliente de terminal ou na caixa de mensagem do app:
 | `/salas` | Lista as salas com contagem de usuários |
 | `/criar <nome>` | Cria uma nova sala e entra nela |
 | `/entrar <nome>` | Entra em uma sala existente |
+| `/msg <nick> <texto>` | Envia uma mensagem privada (`/pm` e `/privado` também funcionam) |
 | `/sair-sala` | Volta para o Lobby |
 | `/usuarios` | Lista os usuários da sala atual |
 | `/onde` | Mostra em qual sala você está |

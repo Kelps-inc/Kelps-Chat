@@ -1,4 +1,5 @@
 CC ?= gcc
+PYTHON ?= python3
 CFLAGS ?= -std=c11 -Wall -Wextra -pedantic -O2
 CPPFLAGS ?= -Isrc/common
 BUILD_DIR := build
@@ -16,7 +17,7 @@ else
 	EXE :=
 endif
 
-.PHONY: all clean server client macos-app
+.PHONY: all clean server client macos-app python-app
 
 all: server client
 
@@ -31,6 +32,9 @@ client: $(BUILD_DIR)
 
 macos-app:
 	./scripts/build_macos_app.sh
+
+python-app:
+	$(PYTHON) scripts/build_python_app.py
 
 clean:
 	rm -rf $(BUILD_DIR)
