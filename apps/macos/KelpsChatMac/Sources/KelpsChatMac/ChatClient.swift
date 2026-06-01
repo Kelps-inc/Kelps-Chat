@@ -409,12 +409,12 @@ final class ChatViewModel: ObservableObject {
     nonisolated private func receiveLoop(on conn: NWConnection) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, done, err in
             if let data, !data.isEmpty, let text = String(data: data, encoding: .utf8) {
-                Task { @MainActor in self?.handleIncoming(text) }
+                Task { @MainActor [weak self] in self?.handleIncoming(text) }
             }
             if err == nil && !done {
                 self?.receiveLoop(on: conn)
             } else {
-                Task { @MainActor in
+                Task { @MainActor [weak self] in
                     self?.state  = .disconnected
                     self?.status = "Conexao encerrada pelo servidor."
                 }
@@ -684,10 +684,10 @@ final class ChatViewModel: ObservableObject {
     private func udpReceiveLoop(on conn: NWConnection) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 1500) { [weak self] data, _, _, err in
             if let data, !data.isEmpty {
-                Task { @MainActor in self?.voice.receivePacket(data) }
+                Task { @MainActor [weak self] in self?.voice.receivePacket(data) }
             }
             if err == nil {
-                Task { @MainActor in self?.udpReceiveLoop(on: conn) }
+                Task { @MainActor [weak self] in self?.udpReceiveLoop(on: conn) }
             }
         }
     }
