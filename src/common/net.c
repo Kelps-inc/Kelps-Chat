@@ -1,3 +1,4 @@
+#define _WIN32_WINNT 0x0600
 /**
  * net.c — Implementação da camada de abstração de rede multiplataforma
  *

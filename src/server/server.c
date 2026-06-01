@@ -256,6 +256,24 @@ static int nick_exists_unlocked(const char *nick, const Client *self)
     return 0;
 }
 
+/**
+ * find_client_by_nick_unlocked — Retorna o cliente ativo com o nick informado.
+ *
+ * ATENÇÃO: state_mutex deve estar bloqueado pelo chamador.
+ */
+static Client *find_client_by_nick_unlocked(const char *nick)
+{
+    int i;
+
+    for (i = 0; i < KC_MAX_CLIENTS; i++) {
+        if (clients[i].active && strcmp(clients[i].nick, nick) == 0) {
+            return &clients[i];
+        }
+    }
+
+    return NULL;
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * Inicialização
  * ═══════════════════════════════════════════════════════════════════════════ */
@@ -508,7 +526,57 @@ static void send_help(Client *client)
 {
     send_notice(client,
         "Comandos: /ajuda, /salas, /criar <sala>, /entrar <sala>, "
-        "/sair-sala, /usuarios, /onde, /voz on, /sair");
+        "/msg <nick> <texto>, /sair-sala, /usuarios, /onde, /voz on, /sair");
+}
+
+/**
+ * send_private_message — Envia uma mensagem privada para um nick conectado.
+ *
+ * Comandos aceitos pelo chamador: /msg, /pm e /privado.
+ * Formato entregue ao destinatário:
+ *   [privado] remetente -> voce: texto
+ */
+static int send_private_message(Client *client, const char *raw_arg)
+{
+    char target_nick[KC_MAX_NICK];
+    char packet[KC_MAX_PACKET];
+    const char *cursor;
+    const char *body;
+    size_t i = 0;
+    Client *target = NULL;
+
+    cursor = skip_spaces(raw_arg);
+    while (cursor[i] != '\0' &&
+           cursor[i] != ' ' &&
+           cursor[i] != '\t' &&
+           i + 1 < sizeof(target_nick)) {
+        target_nick[i] = cursor[i];
+        i++;
+    }
+    target_nick[i] = '\0';
+    body = skip_spaces(cursor + i);
+
+    if (target_nick[0] == '\0' || body[0] == '\0') {
+        send_notice(client, "Uso: /msg <nick> <mensagem>");
+        return 1;
+    }
+
+    mutex_lock(&state_mutex);
+    target = find_client_by_nick_unlocked(target_nick);
+    if (target == NULL) {
+        mutex_unlock(&state_mutex);
+        send_notice(client, "Usuario nao encontrado para mensagem privada.");
+        return 1;
+    }
+
+    snprintf(packet, sizeof(packet), "[privado] %s -> voce: %s\n",
+             client->nick, body);
+    send_to_client(target, packet);
+    mutex_unlock(&state_mutex);
+
+    snprintf(packet, sizeof(packet), "Privado enviado para %s.", target_nick);
+    send_notice(client, packet);
+    return 1;
 }
 
 /**
@@ -870,6 +938,30 @@ static int handle_command(Client *client, const char *message)
         send_to_client(client, packet);
         mutex_unlock(&state_mutex);
         return 1;
+    }
+
+    /* /msg <nick> <texto> — mensagem privada */
+    if (strcmp(message, "/msg") == 0 ||
+        strncmp(message, "/msg ", 5) == 0 ||
+        strncmp(message, "/msg\t", 5) == 0) {
+        arg = skip_spaces(message + 4);
+        return send_private_message(client, arg);
+    }
+
+    /* /pm <nick> <texto> — alias de mensagem privada */
+    if (strcmp(message, "/pm") == 0 ||
+        strncmp(message, "/pm ", 4) == 0 ||
+        strncmp(message, "/pm\t", 4) == 0) {
+        arg = skip_spaces(message + 3);
+        return send_private_message(client, arg);
+    }
+
+    /* /privado <nick> <texto> — alias em português */
+    if (strcmp(message, "/privado") == 0 ||
+        strncmp(message, "/privado ", 9) == 0 ||
+        strncmp(message, "/privado\t", 9) == 0) {
+        arg = skip_spaces(message + 8);
+        return send_private_message(client, arg);
     }
 
     /* /voz usuarios — lista usuarios com endpoint UDP ativo na sala atual */
