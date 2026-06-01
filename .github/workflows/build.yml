@@ -158,21 +158,13 @@ jobs:
           name: linux-builds
           path: release/
 
-      - name: Generate release notes
-        id: notes
-        run: |
-          SHA="${{ github.sha }}"
-          SHORT="${SHA:0:7}"
-          MSG="${{ github.event.head_commit.message }}"
-          echo "body=**Commit:** \`$SHORT\` — $MSG" >> "$GITHUB_OUTPUT"
-
       - name: Publish release (rolling latest)
         uses: ncipollo/release-action@v1
         with:
           tag: latest
           name: "Latest Build"
           body: |
-            ${{ steps.notes.outputs.body }}
+            **Commit:** `${{ github.sha }}` — ${{ github.ref_name }}
 
             ### Arquivos disponíveis
 
