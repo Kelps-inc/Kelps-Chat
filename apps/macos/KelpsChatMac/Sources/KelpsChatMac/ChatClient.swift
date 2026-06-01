@@ -1,5 +1,7 @@
+import AppKit
 import Foundation
 import Network
+import UserNotifications
 
 @MainActor
 final class ChatViewModel: ObservableObject {
@@ -8,14 +10,26 @@ final class ChatViewModel: ObservableObject {
     @Published var host     = "127.0.0.1"
     @Published var nickname = ""
     @Published var roomName = ""
-    @Published var input    = ""
+
+    // Campo de entrada com disparo automático do indicador de digitação
+    @Published var input = "" {
+        didSet {
+            if !input.isEmpty && input != oldValue && canSend {
+                sendTypingIndicator()
+            }
+        }
+    }
 
     // ── State ────────────────────────────────────────────────────────────────
     @Published var state: ConnectionState = .disconnected
     @Published var status = "Informe o IP do servidor e seu nickname."
 
     // ── Chat ─────────────────────────────────────────────────────────────────
+    /// Mensagens da sala atualmente visível (refletido de roomMessages).
     @Published var messages: [ChatMessage] = []
+
+    /// Histórico por sala — preservado ao trocar de canal.
+    private var roomMessages: [String: [ChatMessage]] = [:]
 
     // ── Rooms / users ────────────────────────────────────────────────────────
     @Published var rooms:            [String]       = ["Lobby"]
@@ -29,8 +43,10 @@ final class ChatViewModel: ObservableObject {
     @Published var voiceUsers: [String] = []
 
     /// Nick de cada usuário que está falando agora.
-    /// Atualizado pelo VoiceEngine (local) e pelo parsing dos pacotes UDP (remoto).
     @Published var speakingUsers: Set<String> = []
+
+    // ── Typing indicator ─────────────────────────────────────────────────────
+    @Published var typingUsers: [String] = []
 
     var canSend: Bool { state == .connected }
 
@@ -40,15 +56,16 @@ final class ChatViewModel: ObservableObject {
     private var audioConnection: NWConnection?
     private let voice = VoiceEngine()
 
-    /// Timers de silêncio por usuário remoto.
-    /// Cada pacote recebido reinicia o timer; quando ele dispara (800 ms sem
-    /// pacotes) o usuário é removido de speakingUsers.
-    private var speakingTimers: [String: Timer] = [:]
+    private var speakingTimers:  [String: Timer] = [:]
+    private var syncTimer:       Timer?
 
-    /// Timer de sincronização periódica — garante que o painel de usuários
-    /// e salas seja atualizado mesmo quando um aviso de desconexão é perdido
-    /// (ex.: desconexão abrupta sem FIN TCP ou notificação do servidor).
-    private var syncTimer: Timer?
+    // Indicador de digitação — timers de expiração por usuário
+    private var typingTimers:    [String: Timer] = [:]
+    // Rate-limita o envio de /digitando ao servidor
+    private var lastTypingSent:  Date = .distantPast
+
+    // Controle de histórico — liga/desliga entre os marcadores do servidor
+    private var isReceivingHistory = false
 
     // MARK: - Connection
 
@@ -63,6 +80,8 @@ final class ChatViewModel: ObservableObject {
         state  = .connecting
         status = "Conectando em \(cleanHost):\(port)…"
         appendNotice("Conectando em \(cleanHost):\(port)")
+
+        requestNotificationPermission()
 
         let conn = NWConnection(
             host: NWEndpoint.Host(cleanHost),
@@ -95,21 +114,19 @@ final class ChatViewModel: ObservableObject {
         currentRoomUsers = []
         status           = "Desconectado"
         clearSpeakingState()
+        clearTypingState()
+        isReceivingHistory = false
+        messages     = []
+        roomMessages = [:]
         if shouldAppend { appendNotice("Conexao encerrada.") }
     }
 
     // MARK: - Speaking state
 
-    /// Marca ou desmarca um usuário como falando.
-    ///
-    /// Para o usuário local (isSpeaking = true/false) o estado é aplicado
-    /// diretamente.  Para usuários remotos chamamos sempre com `on: true` e
-    /// deixamos um timer de 800 ms apagar o estado se nenhum novo pacote chegar.
     private func setSpeaking(_ nick: String, on: Bool) {
         speakingTimers[nick]?.invalidate()
         if on {
             speakingUsers.insert(nick)
-            // Timer de silêncio: remove o nick se ficar 800 ms sem pacotes
             speakingTimers[nick] = Timer.scheduledTimer(
                 withTimeInterval: 0.8, repeats: false
             ) { [weak self] _ in
@@ -124,11 +141,59 @@ final class ChatViewModel: ObservableObject {
         }
     }
 
-    /// Remove todos os estados de fala e cancela os timers pendentes.
     private func clearSpeakingState() {
         speakingTimers.values.forEach { $0.invalidate() }
         speakingTimers.removeAll()
         speakingUsers.removeAll()
+    }
+
+    // MARK: - Typing indicator
+
+    private func sendTypingIndicator() {
+        let now = Date()
+        // Envia /digitando no máximo uma vez a cada 2 segundos
+        guard now.timeIntervalSince(lastTypingSent) > 2.0 else { return }
+        lastTypingSent = now
+        sendLine("/digitando")
+    }
+
+    private func addTypingUser(_ nick: String) {
+        typingTimers[nick]?.invalidate()
+        if !typingUsers.contains(nick) { typingUsers.append(nick) }
+        // Remove após 3 segundos sem novo /digitando
+        typingTimers[nick] = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.typingUsers.removeAll { $0 == nick }
+                self?.typingTimers.removeValue(forKey: nick)
+            }
+        }
+    }
+
+    private func clearTypingState() {
+        typingTimers.values.forEach { $0.invalidate() }
+        typingTimers.removeAll()
+        typingUsers.removeAll()
+    }
+
+    // MARK: - Notifications
+
+    private func requestNotificationPermission() {
+        UNUserNotificationCenter.current().requestAuthorization(
+            options: [.alert, .sound, .badge]
+        ) { _, _ in }
+    }
+
+    private func fireNotification(title: String, body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body  = body
+        content.sound = .default
+        let req = UNNotificationRequest(
+            identifier: UUID().uuidString,
+            content: content,
+            trigger: nil
+        )
+        UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
     }
 
     // MARK: - Commands / Sending
@@ -143,9 +208,12 @@ final class ChatViewModel: ObservableObject {
         sendLine(text)
 
         if !text.hasPrefix("/") {
-            messages.append(ChatMessage(
-                text: text, isLocal: true, isNotice: false, sender: nickname
+            appendToRoom(currentRoom, ChatMessage(
+                text: text, isLocal: true, isNotice: false,
+                isHistory: false, isDirect: false, isSeparator: false,
+                sender: nickname
             ))
+            typingUsers.removeAll { $0 == nickname }
         }
     }
 
@@ -173,11 +241,10 @@ final class ChatViewModel: ObservableObject {
         sendLine("/entrar \(name)")
     }
 
-    func leaveRoom() { sendLine("/sair-sala") }
-
-    func listRooms() { sendLine("/salas") }
-
-    func listUsers() { sendLine("/usuarios") }
+    func leaveRoom()    { sendLine("/sair-sala") }
+    func listRooms()    { sendLine("/salas") }
+    func listUsers()    { sendLine("/usuarios") }
+    func showStats()    { sendLine("/stats") }
 
     // MARK: - Voice
 
@@ -199,9 +266,7 @@ final class ChatViewModel: ObservableObject {
 
     func toggleMute() {
         isMuted.toggle()
-        if isMuted {
-            setSpeaking(nickname, on: false)
-        }
+        if isMuted { setSpeaking(nickname, on: false) }
     }
 
     func refreshVoiceUsers() { sendLine("/voz usuarios") }
@@ -231,13 +296,9 @@ final class ChatViewModel: ObservableObject {
         }
     }
 
-    /// Inicia um timer que atualiza a lista de usuários e salas a cada 7 segundos.
-    /// Isso garante que o painel lateral fique correto mesmo quando um aviso de
-    /// desconexão do servidor é perdido (ex.: queda de rede abrupta no par).
     private func startSyncTimer() {
         syncTimer?.invalidate()
         syncTimer = Timer.scheduledTimer(withTimeInterval: 7.0, repeats: true) { [weak self] _ in
-            // Timer callbacks não rodam no MainActor; despacha explicitamente.
             Task { @MainActor [weak self] in
                 guard let self, self.canSend else { return }
                 self.listRooms()
@@ -273,16 +334,54 @@ final class ChatViewModel: ObservableObject {
 
     private func processLine(_ line: String) {
 
+        // ── Histórico: marcadores de início e fim ───────────────────────────
+        if line == "[servidor] --- Historico da sala ---" {
+            isReceivingHistory = true
+            return
+        }
+        if line == "[servidor] --- Fim do historico ---" {
+            isReceivingHistory = false
+            if !(roomMessages[currentRoom]?.isEmpty ?? true) {
+                appendToRoom(currentRoom, .separator("Hoje"))
+            }
+            return
+        }
+
+        // ── Indicador de digitação ──────────────────────────────────────────
+        if line.hasPrefix("[servidor] Digitando:") {
+            let nick = String(line.dropFirst("[servidor] Digitando:".count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !nick.isEmpty && nick != nickname {
+                addTypingUser(nick)
+            }
+            return
+        }
+
+        // ── Mensagem privada ────────────────────────────────────────────────
+        if line.hasPrefix("[privado] ") {
+            let sender = extractPrivateSender(line)
+            appendToRoom(currentRoom, ChatMessage(
+                text: line, isLocal: false, isNotice: false,
+                isHistory: false, isDirect: true, isSeparator: false,
+                sender: sender
+            ))
+            fireNotification(
+                title: "Mensagem privada de \(sender)",
+                body: extractPrivateBody(line)
+            )
+            return
+        }
+
         // ── Rooms list ──────────────────────────────────────────────────────
         if line.hasPrefix("[servidor] Salas: ") {
             parseRoomsList(line)
-            return   // don't echo to chat
+            return
         }
 
         // ── Users list ──────────────────────────────────────────────────────
         if line.hasPrefix("[servidor] Usuarios em ") {
             parseUsersList(line)
-            return   // don't echo to chat
+            return
         }
 
         // ── Voice participants list ─────────────────────────────────────────
@@ -298,7 +397,6 @@ final class ChatViewModel: ObservableObject {
                 .trimmingCharacters(in: CharacterSet(charactersIn: ".\n "))
             didEnterRoom(room)
         } else if line.hasPrefix("[servidor] Sala criada: ") {
-            // "Sala criada: X. Voce entrou nela."
             let roomPart = line
                 .replacingOccurrences(of: "[servidor] Sala criada: ", with: "")
                 .components(separatedBy: ".")
@@ -320,9 +418,10 @@ final class ChatViewModel: ObservableObject {
         updateUsersFromNotice(line)
         updateVoiceUsersFromNotice(line)
 
-        // ── Suppress voice-setup mechanics from main chat ────────────────────
+        // ── Suprimir mensagens internas de mecânica ─────────────────────────
         if line.hasPrefix("[servidor] Voz pronta no UDP") { return }
 
+        // ── Exibe a linha no chat ────────────────────────────────────────────
         appendRemote(line)
     }
 
@@ -332,6 +431,10 @@ final class ChatViewModel: ObservableObject {
         currentRoom = trimmed
         if !rooms.contains(trimmed) { rooms.append(trimmed) }
         currentRoomUsers = []
+        clearTypingState()
+        isReceivingHistory = false
+        // Restaura as mensagens já vistas nessa sala (preservadas em roomMessages)
+        messages = roomMessages[trimmed] ?? []
         autoRefresh()
     }
 
@@ -346,12 +449,11 @@ final class ChatViewModel: ObservableObject {
     // MARK: - Private: Parsing
 
     private func parseRoomsList(_ line: String) {
-        // "[servidor] Salas: Lobby(3) Sala1(1)"
         let raw = line.replacingOccurrences(of: "[servidor] Salas: ", with: "")
         let pairs: [(String, Int)] = raw
             .split(separator: " ")
             .compactMap { token -> (String, Int)? in
-                guard let openParen = token.firstIndex(of: "("),
+                guard let openParen  = token.firstIndex(of: "("),
                       let closeParen = token.firstIndex(of: ")") else { return nil }
                 let name  = String(token[..<openParen])
                 let count = Int(token[token.index(after: openParen)..<closeParen]) ?? 0
@@ -360,67 +462,48 @@ final class ChatViewModel: ObservableObject {
         guard !pairs.isEmpty else { return }
         rooms          = pairs.map(\.0)
         roomUserCounts = Dictionary(uniqueKeysWithValues: pairs)
-
-        // Make sure current room is in list
         if !rooms.contains(currentRoom) { rooms.insert(currentRoom, at: 0) }
     }
 
     private func parseUsersList(_ line: String) {
-        // "[servidor] Usuarios em Lobby: davi alice "
         let afterPrefix = line.replacingOccurrences(of: "[servidor] Usuarios em ", with: "")
         guard let colon = afterPrefix.firstIndex(of: ":") else { return }
         let usersStr = String(afterPrefix[afterPrefix.index(after: colon)...])
-        currentRoomUsers = usersStr
-            .split(separator: " ")
-            .map(String.init)
-            .filter { !$0.isEmpty }
+        currentRoomUsers = usersStr.split(separator: " ").map(String.init).filter { !$0.isEmpty }
     }
 
     private func parseVoiceUsersList(_ line: String) {
-        // "[servidor] Voz em Lobby: davi alice "
         let afterPrefix = line.replacingOccurrences(of: "[servidor] Voz em ", with: "")
         guard let colon = afterPrefix.firstIndex(of: ":") else { return }
         let usersStr = String(afterPrefix[afterPrefix.index(after: colon)...])
-        voiceUsers = usersStr
-            .split(separator: " ")
-            .map(String.init)
-            .filter { !$0.isEmpty }
+        voiceUsers = usersStr.split(separator: " ").map(String.init).filter { !$0.isEmpty }
     }
 
     private func updateUsersFromNotice(_ line: String) {
-        // Joined current room
         if line.hasPrefix("[servidor] ") && line.hasSuffix(" entrou na sala.") {
             let nick = extractNick(from: line, suffix: " entrou na sala.")
             if !nick.isEmpty && !currentRoomUsers.contains(nick) {
                 currentRoomUsers.append(nick)
             }
-            // Refresh counts
             autoRefresh()
-        }
-
-        // Returned to lobby
-        else if line.hasPrefix("[servidor] ") && line.hasSuffix(" entrou no Lobby.") {
+        } else if line.hasPrefix("[servidor] ") && line.hasSuffix(" entrou no Lobby.") {
             let nick = extractNick(from: line, suffix: " entrou no Lobby.")
             if currentRoom == "Lobby" && !nick.isEmpty && !currentRoomUsers.contains(nick) {
                 currentRoomUsers.append(nick)
             }
             autoRefresh()
-        }
-
-        // Left current room
-        else if line.hasPrefix("[servidor] ") && line.hasSuffix(" saiu da sala.") {
+        } else if line.hasPrefix("[servidor] ") && line.hasSuffix(" saiu da sala.") {
             let nick = extractNick(from: line, suffix: " saiu da sala.")
             currentRoomUsers.removeAll { $0 == nick }
-            voiceUsers.removeAll { $0 == nick }
+            voiceUsers.removeAll      { $0 == nick }
+            typingUsers.removeAll     { $0 == nick }
             setSpeaking(nick, on: false)
             autoRefresh()
-        }
-
-        // Disconnected
-        else if line.hasPrefix("[servidor] ") && line.hasSuffix(" saiu do chat.") {
+        } else if line.hasPrefix("[servidor] ") && line.hasSuffix(" saiu do chat.") {
             let nick = extractNick(from: line, suffix: " saiu do chat.")
             currentRoomUsers.removeAll { $0 == nick }
-            voiceUsers.removeAll { $0 == nick }
+            voiceUsers.removeAll      { $0 == nick }
+            typingUsers.removeAll     { $0 == nick }
             setSpeaking(nick, on: false)
             autoRefresh()
         }
@@ -429,9 +512,7 @@ final class ChatViewModel: ObservableObject {
     private func updateVoiceUsersFromNotice(_ line: String) {
         if line.hasPrefix("[servidor] ") && line.hasSuffix(" entrou no chat de voz.") {
             let nick = extractNick(from: line, suffix: " entrou no chat de voz.")
-            if !nick.isEmpty && !voiceUsers.contains(nick) {
-                voiceUsers.append(nick)
-            }
+            if !nick.isEmpty && !voiceUsers.contains(nick) { voiceUsers.append(nick) }
         } else if line.hasPrefix("[servidor] ") && line.hasSuffix(" saiu do chat de voz.") {
             let nick = extractNick(from: line, suffix: " saiu do chat de voz.")
             voiceUsers.removeAll { $0 == nick }
@@ -444,6 +525,21 @@ final class ChatViewModel: ObservableObject {
             .replacingOccurrences(of: "[servidor] ", with: "")
             .replacingOccurrences(of: suffix, with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func extractPrivateSender(_ line: String) -> String {
+        // "[privado] sender -> voce: body"
+        let rest = String(line.dropFirst("[privado] ".count))
+        if let arrow = rest.range(of: " -> ") {
+            return String(rest[..<arrow.lowerBound]).trimmingCharacters(in: .whitespaces)
+        }
+        return rest.components(separatedBy: ":").first?.trimmingCharacters(in: .whitespaces) ?? ""
+    }
+
+    private func extractPrivateBody(_ line: String) -> String {
+        let rest = String(line.dropFirst("[privado] ".count))
+        guard let colon = rest.firstIndex(of: ":") else { return rest }
+        return String(rest[rest.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
     }
 
     // MARK: - Private: Audio UDP
@@ -460,43 +556,26 @@ final class ChatViewModel: ObservableObject {
         udp.stateUpdateHandler = { [weak self] s in
             Task { @MainActor in
                 guard let self, case .ready = s else { return }
-                // Register endpoint with server
                 let nick    = self.nickname.trimmingCharacters(in: .whitespacesAndNewlines)
                 let payload = Data("KCVOICE \(nick)".utf8)
                 udp.send(content: payload, completion: .contentProcessed { _ in })
 
                 self.voiceEnabled = true
-                if !self.voiceUsers.contains(nick) {
-                    self.voiceUsers.append(nick)
-                }
+                if !self.voiceUsers.contains(nick) { self.voiceUsers.append(nick) }
                 self.appendNotice("Voz ativada – capturando audio em tempo real.")
 
-                // Wire voice engine to send over UDP
                 self.voice.onSendPacket = { [weak self] data in
                     guard let self, !self.isMuted else { return }
                     self.sendAudioPacket(data)
                 }
-
-                // Indicador de fala — usuário local
                 self.voice.onSpeakingChanged = { [weak self] isSpeaking in
                     guard let self else { return }
-                    guard !self.isMuted else {
-                        self.setSpeaking(self.nickname, on: false)
-                        return
-                    }
-                    if isSpeaking {
-                        self.setSpeaking(self.nickname, on: true)
-                    } else {
-                        self.setSpeaking(self.nickname, on: false)
-                    }
+                    guard !self.isMuted else { self.setSpeaking(self.nickname, on: false); return }
+                    self.setSpeaking(self.nickname, on: isSpeaking)
                 }
-
-                // Indicador de fala — usuários remotos
                 self.voice.onRemoteSpeaking = { [weak self] nick in
                     guard let self else { return }
-                    if !self.voiceUsers.contains(nick) {
-                        self.voiceUsers.append(nick)
-                    }
+                    if !self.voiceUsers.contains(nick) { self.voiceUsers.append(nick) }
                     self.setSpeaking(nick, on: true)
                 }
 
@@ -504,8 +583,6 @@ final class ChatViewModel: ObservableObject {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
                     self?.refreshVoiceUsers()
                 }
-
-                // Start receiving remote audio
                 self.udpReceiveLoop(on: udp)
             }
         }
@@ -531,30 +608,76 @@ final class ChatViewModel: ObservableObject {
     // MARK: - Private: Helpers
 
     private func appendRemote(_ text: String) {
-        // Parse "[RoomName] nick: message" format to extract sender
-        var sender = ""
-        var displayText = text
+        var sender     = ""
+        var targetRoom = currentRoom
+
+        // Parse "[Sala] nick: texto" para extrair sala e remetente
         if text.hasPrefix("[") && !text.hasPrefix("[servidor]") {
             if let bracket = text.firstIndex(of: "]"),
                let colon  = text.firstIndex(of: ":"),
                colon > bracket {
+                let room = String(text[text.index(after: text.startIndex)..<bracket])
+                if !room.isEmpty { targetRoom = room }
                 let afterBracket = String(text[text.index(after: bracket)...])
                 sender = afterBracket
                     .components(separatedBy: ":")
                     .first?
                     .trimmingCharacters(in: .whitespaces) ?? ""
-                displayText = text
             }
         }
-        messages.append(ChatMessage(
-            text:    displayText,
-            isLocal: false,
-            isNotice: text.hasPrefix("[servidor]"),
-            sender:  sender
-        ))
+
+        // Remove remetente da lista de "está digitando" ao receber mensagem
+        if !sender.isEmpty {
+            typingUsers.removeAll { $0 == sender }
+            typingTimers[sender]?.invalidate()
+            typingTimers.removeValue(forKey: sender)
+        }
+
+        let isNotice = text.hasPrefix("[servidor]")
+
+        // Notificação para mensagens de terceiros quando app não está em foco
+        if !isNotice && !sender.isEmpty && sender != nickname && !NSApp.isActive {
+            fireNotification(
+                title: "\(sender) em #\(targetRoom)",
+                body: extractMessageBody(text)
+            )
+        }
+
+        let msg = ChatMessage(
+            text:        text,
+            isLocal:     false,
+            isNotice:    isNotice,
+            isHistory:   isReceivingHistory,
+            isDirect:    false,
+            isSeparator: false,
+            sender:      sender
+        )
+        appendToRoom(targetRoom, msg)
+    }
+
+    private func extractMessageBody(_ text: String) -> String {
+        // "[Room] nick: body" → "body"
+        guard let bracket = text.firstIndex(of: "]") else { return text }
+        let rest = String(text[text.index(after: bracket)...]).trimmingCharacters(in: .whitespaces)
+        guard let colon = rest.firstIndex(of: ":") else { return rest }
+        return String(rest[rest.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Adiciona uma mensagem ao histórico da `room`.
+    /// Só atualiza `messages` (a lista visível) se for a sala atual.
+    private func appendToRoom(_ room: String, _ msg: ChatMessage) {
+        if roomMessages[room] == nil { roomMessages[room] = [] }
+        roomMessages[room]!.append(msg)
+        if room == currentRoom {
+            messages.append(msg)
+        }
     }
 
     private func appendNotice(_ text: String) {
-        messages.append(ChatMessage(text: text, isLocal: false, isNotice: true, sender: ""))
+        let msg = ChatMessage(
+            text: text, isLocal: false, isNotice: true,
+            isHistory: false, isDirect: false, isSeparator: false, sender: ""
+        )
+        appendToRoom(currentRoom, msg)
     }
 }

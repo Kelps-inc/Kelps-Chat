@@ -64,6 +64,8 @@ COMMANDS = [
     ("/sair-sala", "Volta para o Lobby"),
     ("/usuarios", "Lista usuarios da sala atual"),
     ("/onde", "Mostra a sala atual"),
+    ("/stats", "Exibe metricas do servidor"),
+    ("/kick <nick>", "Remove usuario da sala (admin)"),
     ("/voz on", "Ativa registro UDP de voz"),
     ("/voz off", "Sai da voz"),
     ("/voz usuarios", "Lista usuarios em voz"),
@@ -975,8 +977,19 @@ class KelpsChatWindow(QMainWindow):
             QTimer.singleShot(250, self.refresh_lists)
 
         self._update_people_from_notice(line)
-        if not line.startswith("[servidor] Voz pronta no UDP"):
-            self.add_message(parse_chat_line(line))
+        if line.startswith("[servidor] Voz pronta no UDP"):
+            return
+        if line.startswith("[servidor] Digitando:"):
+            return
+        _HISTORY_MARKERS = (
+            "[servidor] --- Historico da sala ---",
+            "[servidor] --- Fim do historico ---",
+            "[servidor] ==========================",
+        )
+        if any(line.startswith(m) for m in _HISTORY_MARKERS):
+            self.add_message(Message(text=line.replace("[servidor] ", "", 1), is_notice=True))
+            return
+        self.add_message(parse_chat_line(line))
         self._refresh_all()
 
     def _parse_rooms(self, line: str) -> None:

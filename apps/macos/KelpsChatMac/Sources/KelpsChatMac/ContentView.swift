@@ -29,6 +29,7 @@ struct ContentView: View {
                 } else {
                     MessageListView()
                 }
+                TypingIndicatorView(users: chat.typingUsers)
                 ComposerView(inputFocused: $inputFocused)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -474,6 +475,19 @@ private struct ChannelHeaderView: View {
                 .background(Color.secondary.opacity(0.15), in: Capsule())
             }
 
+            // Stats button
+            if chat.canSend {
+                Button {
+                    chat.showStats()
+                } label: {
+                    Image(systemName: "chart.bar")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Status do servidor (/stats)")
+            }
+
             // Leave channel button (if not in lobby)
             if chat.currentRoom != "Lobby" && chat.canSend {
                 Button {
@@ -612,10 +626,16 @@ private struct MessageRow: View {
     @State private var isHovered = false
 
     var body: some View {
-        if message.isNotice {
+        if message.isSeparator {
+            DateSeparatorRow(label: message.text)
+        } else if message.isNotice {
             NoticeRow(text: message.text)
+        } else if message.isDirect {
+            DirectMessageRow(message: message, myNick: myNick, isHovered: isHovered)
+                .onHover { isHovered = $0 }
         } else {
             ChatRow(message: message, myNick: myNick, isHovered: isHovered)
+                .opacity(message.isHistory ? 0.65 : 1.0)
                 .onHover { isHovered = $0 }
         }
     }
@@ -640,12 +660,95 @@ private struct NoticeRow: View {
     }
 }
 
+// MARK: - Date separator
+
+private struct DateSeparatorRow: View {
+    let label: String
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Rectangle()
+                .fill(Color.white.opacity(0.1))
+                .frame(height: 1)
+            Text(label)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+            Rectangle()
+                .fill(Color.white.opacity(0.1))
+                .frame(height: 1)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+    }
+}
+
+// MARK: - Direct message row
+
+private struct DirectMessageRow: View {
+    let message:   ChatMessage
+    let myNick:    String
+    let isHovered: Bool
+
+    private var parts: (sender: String, body: String) {
+        let text = message.text
+        // "[privado] sender: body"
+        if text.hasPrefix("[privado] ") {
+            let rest = String(text.dropFirst("[privado] ".count))
+            if let colon = rest.firstIndex(of: ":") {
+                let sender = String(rest[..<colon]).trimmingCharacters(in: .whitespaces)
+                let body   = String(rest[rest.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                return (sender, body)
+            }
+        }
+        return (myNick, text)
+    }
+
+    var body: some View {
+        let p = parts
+        HStack(alignment: .top, spacing: 10) {
+            ZStack {
+                Circle()
+                    .fill(Color.purple.opacity(0.65))
+                    .frame(width: 28, height: 28)
+                Text(String(p.sender.prefix(1)).uppercased())
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(.white)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(p.sender)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.purple)
+                    Label("privado", systemImage: "lock.fill")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .labelStyle(.titleAndIcon)
+                }
+                Text(p.body)
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background {
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color.purple.opacity(isHovered ? 0.14 : 0.07))
+        }
+    }
+}
+
 private struct ChatRow: View {
     let message:   ChatMessage
     let myNick:    String
     let isHovered: Bool
 
-    // Extract room and sender from "[Room] nick: text"
     private var parts: (room: String, sender: String, body: String) {
         let text = message.text
         if text.hasPrefix("[") {
@@ -667,46 +770,112 @@ private struct ChatRow: View {
     }
 
     var body: some View {
-        let p = parts
-        HStack(alignment: .top, spacing: 10) {
-            // Avatar
-            ZStack {
-                Circle()
-                    .fill(isLocal ? Color.accentColor.opacity(0.8) : Color.secondary.opacity(0.3))
-                    .frame(width: 28, height: 28)
-                Text(String(p.sender.prefix(1)).uppercased())
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(.white)
+        let p     = parts
+        let body  = p.body.isEmpty ? message.text : p.body
+        let label = isLocal ? "Você" : p.sender
+
+        HStack(alignment: .bottom, spacing: 8) {
+            if isLocal {
+                Spacer(minLength: 48)
+            } else {
+                // Avatar à esquerda para mensagens alheias
+                ZStack {
+                    Circle()
+                        .fill(Color.secondary.opacity(0.28))
+                        .frame(width: 28, height: 28)
+                    Text(String(p.sender.prefix(1)).uppercased())
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(.white)
+                }
             }
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(isLocal ? "Você" : p.sender)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(isLocal ? Color.accentColor : .primary)
-                    if !p.room.isEmpty {
-                        Text("#\(p.room)")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(.secondary)
-                    }
+            VStack(alignment: isLocal ? .trailing : .leading, spacing: 3) {
+                // Nome do remetente (apenas para mensagens alheias)
+                if !isLocal {
+                    Text(label)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
                 }
-                Text(p.body.isEmpty ? message.text : p.body)
+
+                // Bolha da mensagem
+                Text(body)
                     .font(.system(size: 13.5))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(isLocal ? .white : .primary)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        isLocal
+                            ? Color.accentColor
+                            : Color.white.opacity(0.08),
+                        in: BubbleShape(isLocal: isLocal)
+                    )
+                    .shadow(color: .black.opacity(0.12), radius: 2, y: 1)
             }
 
-            Spacer()
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background {
-            if isHovered {
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(Color.white.opacity(0.04))
+            if !isLocal {
+                Spacer(minLength: 48)
+            } else {
+                // Avatar à direita para próprias mensagens
+                ZStack {
+                    Circle()
+                        .fill(Color.accentColor.opacity(0.75))
+                        .frame(width: 28, height: 28)
+                    Text(String(myNick.prefix(1)).uppercased())
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(.white)
+                }
             }
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 3)
+    }
+}
+
+/// Forma de bolha com canto reto no lado do remetente (estilo iMessage).
+private struct BubbleShape: Shape {
+    let isLocal: Bool
+    private let r: CGFloat = 16
+
+    func path(in rect: CGRect) -> Path {
+        let flatCorner: CGFloat = 4
+        var p = Path()
+
+        if isLocal {
+            // Canto inferior-direito reto (lado do avatar)
+            p.move(to: CGPoint(x: rect.minX + r, y: rect.minY))
+            p.addLine(to: CGPoint(x: rect.maxX - r, y: rect.minY))
+            p.addArc(center: CGPoint(x: rect.maxX - r, y: rect.minY + r),
+                     radius: r, startAngle: .degrees(-90), endAngle: .degrees(0), clockwise: false)
+            p.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - flatCorner))
+            p.addArc(center: CGPoint(x: rect.maxX - flatCorner, y: rect.maxY - flatCorner),
+                     radius: flatCorner, startAngle: .degrees(0), endAngle: .degrees(90), clockwise: false)
+            p.addLine(to: CGPoint(x: rect.minX + r, y: rect.maxY))
+            p.addArc(center: CGPoint(x: rect.minX + r, y: rect.maxY - r),
+                     radius: r, startAngle: .degrees(90), endAngle: .degrees(180), clockwise: false)
+            p.addLine(to: CGPoint(x: rect.minX, y: rect.minY + r))
+            p.addArc(center: CGPoint(x: rect.minX + r, y: rect.minY + r),
+                     radius: r, startAngle: .degrees(180), endAngle: .degrees(270), clockwise: false)
+        } else {
+            // Canto inferior-esquerdo reto (lado do avatar)
+            p.move(to: CGPoint(x: rect.minX + r, y: rect.minY))
+            p.addLine(to: CGPoint(x: rect.maxX - r, y: rect.minY))
+            p.addArc(center: CGPoint(x: rect.maxX - r, y: rect.minY + r),
+                     radius: r, startAngle: .degrees(-90), endAngle: .degrees(0), clockwise: false)
+            p.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - r))
+            p.addArc(center: CGPoint(x: rect.maxX - r, y: rect.maxY - r),
+                     radius: r, startAngle: .degrees(0), endAngle: .degrees(90), clockwise: false)
+            p.addLine(to: CGPoint(x: rect.minX + flatCorner, y: rect.maxY))
+            p.addArc(center: CGPoint(x: rect.minX + flatCorner, y: rect.maxY - flatCorner),
+                     radius: flatCorner, startAngle: .degrees(90), endAngle: .degrees(180), clockwise: false)
+            p.addLine(to: CGPoint(x: rect.minX, y: rect.minY + r))
+            p.addArc(center: CGPoint(x: rect.minX + r, y: rect.minY + r),
+                     radius: r, startAngle: .degrees(180), endAngle: .degrees(270), clockwise: false)
+        }
+        p.closeSubpath()
+        return p
     }
 }
 
@@ -751,6 +920,47 @@ private struct EmptyChannelView: View {
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+// MARK: - Typing indicator
+
+private struct TypingIndicatorView: View {
+    let users: [String]
+
+    var body: some View {
+        if !users.isEmpty {
+            HStack(spacing: 8) {
+                // Três pontos animados
+                HStack(spacing: 3) {
+                    ForEach(0..<3, id: \.self) { _ in
+                        Circle()
+                            .fill(Color.secondary.opacity(0.6))
+                            .frame(width: 4, height: 4)
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 5)
+                .background(Color.secondary.opacity(0.12), in: Capsule())
+
+                Text(typingText)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 5)
+            .transition(.opacity.combined(with: .move(edge: .bottom)))
+        }
+    }
+
+    private var typingText: String {
+        switch users.count {
+        case 1:  return "\(users[0]) está digitando..."
+        case 2:  return "\(users[0]) e \(users[1]) estão digitando..."
+        default: return "Várias pessoas estão digitando..."
+        }
     }
 }
 

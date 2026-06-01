@@ -1,12 +1,20 @@
 import Foundation
 
 struct ChatMessage: Identifiable, Equatable {
-    let id        = UUID()
-    let text:       String
-    let isLocal:    Bool
-    let isNotice:   Bool
-    let sender:     String   // empty for notices / local messages
-    let createdAt   = Date()
+    let id          = UUID()
+    let text:        String
+    let isLocal:     Bool
+    let isNotice:    Bool
+    let isHistory:   Bool
+    let isDirect:    Bool
+    let isSeparator: Bool
+    let sender:      String
+    let createdAt    = Date()
+
+    static func separator(_ label: String) -> ChatMessage {
+        ChatMessage(text: label, isLocal: false, isNotice: false,
+                    isHistory: false, isDirect: false, isSeparator: true, sender: "")
+    }
 }
 
 enum ConnectionState: Equatable {

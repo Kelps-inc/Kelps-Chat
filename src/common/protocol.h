@@ -55,6 +55,14 @@
  */
 #define KC_DEFAULT_PORT    "5555"
 
+/* ── Histórico, moderação e rate limiting ────────────────────────────────── */
+
+/** Número de mensagens enviadas ao cliente ao entrar em uma sala. */
+#define KC_MAX_HISTORY_LINES   20
+
+/** Limite de mensagens de chat por segundo por cliente (anti-spam). */
+#define KC_RATE_LIMIT_PER_SEC   5
+
 /* ── Identificador de pacote de voz ─────────────────────────────────────── */
 
 /**

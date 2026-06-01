@@ -47,10 +47,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* Para TCP_KEEPALIVE (macOS) / TCP_KEEPIDLE (Linux) */
 #ifndef _WIN32
 #   include <netinet/tcp.h>
+#   include <sys/stat.h>   /* mkdir — criação do diretório de logs */
+#else
+#   include <direct.h>     /* _mkdir (Windows) */
 #endif
 
 /* ── Constantes internas ─────────────────────────────────────────────────── */
@@ -68,14 +72,16 @@ enum {
 /**
  * Room — Representa uma sala de bate-papo.
  *
- * @param active  1 se a sala existe; 0 se o slot está livre para reuso.
- * @param id      Índice do slot no array rooms[] (== posição no array).
- * @param name    Nome da sala (até KC_MAX_ROOM_NAME - 1 caracteres).
+ * @param active      1 se a sala existe; 0 se o slot está livre para reuso.
+ * @param id          Índice do slot no array rooms[] (== posição no array).
+ * @param name        Nome da sala (até KC_MAX_ROOM_NAME - 1 caracteres).
+ * @param admin_nick  Nick do criador da sala (admin). Vazio no Lobby.
  */
 typedef struct Room {
     int  active;
     int  id;
     char name[KC_MAX_ROOM_NAME];
+    char admin_nick[KC_MAX_NICK];
 } Room;
 
 /**
@@ -89,6 +95,8 @@ typedef struct Room {
  * @param udp_addr        Endereço UDP registrado (struct sockaddr_storage).
  * @param udp_addr_len    Comprimento de udp_addr.
  * @param thread          Handle/id da thread dedicada a este cliente.
+ * @param rate_window     Timestamp do início da janela de rate limiting.
+ * @param rate_count      Mensagens enviadas na janela de 1 segundo atual.
  */
 typedef struct Client {
     int                      active;
@@ -99,6 +107,8 @@ typedef struct Client {
     struct sockaddr_storage  udp_addr;
     socklen_t                udp_addr_len;
     thread_t                 thread;
+    time_t                   rate_window;
+    int                      rate_count;
 } Client;
 
 /* ── Estado global do servidor ───────────────────────────────────────────── */
@@ -120,6 +130,12 @@ static mutex_t state_mutex;
  * Inicializado por server_run() e usado pela thread audio_relay_loop.
  */
 static socket_t audio_socket = SOCKET_INVALID;
+
+/** Timestamp de início do servidor — usado pelo comando /stats. */
+static time_t g_start_time    = 0;
+
+/** Total de mensagens de chat processadas — usado pelo comando /stats. */
+static long   g_total_messages = 0;
 
 /* ═══════════════════════════════════════════════════════════════════════════
  * Funções utilitárias internas
@@ -288,8 +304,9 @@ static Client *find_client_by_nick_unlocked(const char *nick)
 static void init_rooms(void)
 {
     memset(rooms, 0, sizeof(rooms));
-    rooms[DEFAULT_ROOM_ID].active = 1;
-    rooms[DEFAULT_ROOM_ID].id     = DEFAULT_ROOM_ID;
+    rooms[DEFAULT_ROOM_ID].active        = 1;
+    rooms[DEFAULT_ROOM_ID].id            = DEFAULT_ROOM_ID;
+    rooms[DEFAULT_ROOM_ID].admin_nick[0] = '\0';  /* Lobby não tem admin */
     snprintf(rooms[DEFAULT_ROOM_ID].name,
              sizeof(rooms[DEFAULT_ROOM_ID].name),
              "Lobby");
@@ -377,6 +394,8 @@ static Client *add_client(socket_t socket)
             clients[i].room_id        = DEFAULT_ROOM_ID;
             clients[i].udp_registered = 0;
             clients[i].udp_addr_len   = 0;
+            clients[i].rate_window    = 0;
+            clients[i].rate_count     = 0;
             client = &clients[i];
             break;
         }
@@ -516,6 +535,247 @@ static void copy_limited(char *dest, size_t dest_size, const char *src)
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
+ * Histórico de mensagens — I/O de arquivo por sala
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+/**
+ * init_log_dir — Cria o diretório "logs/" para armazenar os históricos.
+ *
+ * Executado uma vez em server_run(). Falha silenciosa se o diretório
+ * já existir.
+ */
+static void init_log_dir(void)
+{
+#ifdef _WIN32
+    _mkdir("logs");
+#else
+    mkdir("logs", 0755);
+#endif
+}
+
+/**
+ * history_append — Acrescenta uma mensagem ao arquivo de log da sala.
+ *
+ * Cada linha salva tem o formato "[sala] nick: texto" (sem newline duplo).
+ * Usa fopen(append) para que múltiplas escritas sejam serializadas pelo SO.
+ *
+ * @param room_name  Nome da sala (já sanitizado).
+ * @param message    Linha formatada no protocolo ("[sala] nick: texto\n").
+ */
+static void history_append(const char *room_name, const char *message)
+{
+    char  path[512];
+    FILE *f;
+    char  clean[KC_MAX_PACKET];
+    int   len;
+
+    if (!room_name || !message || room_name[0] == '\0') return;
+
+    snprintf(path, sizeof(path), "logs/%s.log", room_name);
+    f = fopen(path, "a");
+    if (!f) return;
+
+    copy_limited(clean, sizeof(clean), message);
+    len = (int)strlen(clean);
+    if (len > 0 && clean[len - 1] == '\n') clean[len - 1] = '\0';
+
+    fprintf(f, "%s\n", clean);
+    fclose(f);
+}
+
+/**
+ * history_send — Envia as últimas KC_MAX_HISTORY_LINES mensagens ao cliente.
+ *
+ * Usa um buffer circular de KC_MAX_HISTORY_LINES slots para manter apenas
+ * as linhas mais recentes sem alocação dinâmica. Envia um cabeçalho e
+ * rodapé para que o cliente possa identificar o bloco de histórico.
+ *
+ * @param client     Cliente que acabou de entrar na sala.
+ * @param room_name  Nome da sala cujo histórico será enviado.
+ */
+static void history_send(Client *client, const char *room_name)
+{
+    char  path[512];
+    FILE *f;
+    char  lines[KC_MAX_HISTORY_LINES][KC_MAX_PACKET];
+    int   count = 0;
+    char  buf[KC_MAX_PACKET];
+    int   i, total, start;
+    char  packet[KC_MAX_PACKET];
+
+    if (!room_name || room_name[0] == '\0') return;
+
+    snprintf(path, sizeof(path), "logs/%s.log", room_name);
+    f = fopen(path, "r");
+    if (!f) return;
+
+    while (fgets(buf, sizeof(buf), f) != NULL) {
+        int slot = count % KC_MAX_HISTORY_LINES;
+        protocol_trim_newline(buf);
+        copy_limited(lines[slot], sizeof(lines[slot]), buf);
+        count++;
+    }
+    fclose(f);
+
+    if (count == 0) return;
+
+    mutex_lock(&state_mutex);
+    send_to_client(client, "[servidor] --- Historico da sala ---\n");
+    mutex_unlock(&state_mutex);
+
+    total = count < KC_MAX_HISTORY_LINES ? count : KC_MAX_HISTORY_LINES;
+    start = count < KC_MAX_HISTORY_LINES ? 0 : (count % KC_MAX_HISTORY_LINES);
+
+    for (i = 0; i < total; i++) {
+        int idx = (start + i) % KC_MAX_HISTORY_LINES;
+        snprintf(packet, sizeof(packet), "%s\n", lines[idx]);
+        mutex_lock(&state_mutex);
+        send_to_client(client, packet);
+        mutex_unlock(&state_mutex);
+    }
+
+    mutex_lock(&state_mutex);
+    send_to_client(client, "[servidor] --- Fim do historico ---\n");
+    mutex_unlock(&state_mutex);
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * Moderação — remoção de usuário (kick)
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+/**
+ * handle_kick — Remove um usuário da sala atual (apenas o admin pode usar).
+ *
+ * O admin é o criador da sala (armazenado em rooms[].admin_nick).
+ * Fechar o socket do alvo faz a thread de atendimento dele receber erro
+ * em recv() e encerrar naturalmente, acionando a limpeza do slot.
+ *
+ * @param client    Admin que executou o comando.
+ * @param raw_nick  Nick do usuário a ser removido.
+ * @return          1 (comando tratado).
+ */
+static int handle_kick(Client *client, const char *raw_nick)
+{
+    char     target_nick[KC_MAX_NICK];
+    char     packet[KC_MAX_PACKET];
+    char     notice[KC_MAX_PACKET];
+    int      my_room;
+    int      i;
+    socket_t target_socket = SOCKET_INVALID;
+
+    copy_limited(target_nick, sizeof(target_nick), raw_nick);
+    sanitize_nick(target_nick);
+
+    if (target_nick[0] == '\0') {
+        send_notice(client, "Uso: /kick <nick>");
+        return 1;
+    }
+
+    mutex_lock(&state_mutex);
+    my_room = client->room_id;
+
+    if (my_room == DEFAULT_ROOM_ID) {
+        mutex_unlock(&state_mutex);
+        send_notice(client, "Kick so e permitido em salas criadas por usuarios.");
+        return 1;
+    }
+
+    if (strcmp(rooms[my_room].admin_nick, client->nick) != 0) {
+        mutex_unlock(&state_mutex);
+        send_notice(client, "Apenas o admin da sala pode usar /kick.");
+        return 1;
+    }
+
+    if (strcmp(target_nick, client->nick) == 0) {
+        mutex_unlock(&state_mutex);
+        send_notice(client, "Voce nao pode se remover da propria sala.");
+        return 1;
+    }
+
+    for (i = 0; i < KC_MAX_CLIENTS; i++) {
+        if (clients[i].active &&
+            clients[i].room_id == my_room &&
+            strcmp(clients[i].nick, target_nick) == 0) {
+            send_to_client(&clients[i],
+                "[servidor] Voce foi removido da sala pelo admin.\n");
+            target_socket = clients[i].socket;
+            break;
+        }
+    }
+    mutex_unlock(&state_mutex);
+
+    if (target_socket == SOCKET_INVALID) {
+        send_notice(client, "Usuario nao encontrado nesta sala.");
+        return 1;
+    }
+
+    net_close(target_socket);
+
+    snprintf(notice, sizeof(notice),
+             "%s foi removido da sala pelo admin.", target_nick);
+    protocol_format_notice(packet, sizeof(packet), notice);
+    broadcast_room(my_room, packet, NULL);
+
+    return 1;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * Estatísticas do servidor
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+/**
+ * send_stats — Envia ao cliente um painel com métricas do servidor.
+ *
+ * Calcula o uptime a partir de g_start_time (definido em server_run).
+ * Conta clientes e salas ativos iterando os arrays sob o mutex.
+ */
+static void send_stats(Client *client)
+{
+    char   packet[KC_MAX_PACKET];
+    time_t now     = time(NULL);
+    long   elapsed = (long)(now - g_start_time);
+    long   hours   = elapsed / 3600;
+    long   minutes = (elapsed % 3600) / 60;
+    long   seconds = elapsed % 60;
+    int    active_clients = 0;
+    int    active_rooms   = 0;
+    int    i;
+
+    mutex_lock(&state_mutex);
+    for (i = 0; i < KC_MAX_CLIENTS; i++) {
+        if (clients[i].active) active_clients++;
+    }
+    for (i = 0; i < KC_MAX_ROOMS; i++) {
+        if (rooms[i].active) active_rooms++;
+    }
+
+    send_to_client(client, "[servidor] === Status do servidor ===\n");
+
+    snprintf(packet, sizeof(packet),
+             "[servidor] Uptime: %ldh %02ldm %02lds\n",
+             hours, minutes, seconds);
+    send_to_client(client, packet);
+
+    snprintf(packet, sizeof(packet),
+             "[servidor] Clientes conectados: %d/%d\n",
+             active_clients, KC_MAX_CLIENTS);
+    send_to_client(client, packet);
+
+    snprintf(packet, sizeof(packet),
+             "[servidor] Salas ativas: %d/%d\n",
+             active_rooms, KC_MAX_ROOMS);
+    send_to_client(client, packet);
+
+    snprintf(packet, sizeof(packet),
+             "[servidor] Mensagens enviadas: %ld\n",
+             g_total_messages);
+    send_to_client(client, packet);
+
+    send_to_client(client, "[servidor] ==========================\n");
+    mutex_unlock(&state_mutex);
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
  * Handlers de comandos do cliente
  * ═══════════════════════════════════════════════════════════════════════════ */
 
@@ -526,7 +786,8 @@ static void send_help(Client *client)
 {
     send_notice(client,
         "Comandos: /ajuda, /salas, /criar <sala>, /entrar <sala>, "
-        "/msg <nick> <texto>, /sair-sala, /usuarios, /onde, /voz on, /sair");
+        "/msg <nick> <texto>, /sair-sala, /usuarios, /onde, /voz on, "
+        "/stats, /kick <nick>, /sair");
 }
 
 /**
@@ -558,6 +819,11 @@ static int send_private_message(Client *client, const char *raw_arg)
 
     if (target_nick[0] == '\0' || body[0] == '\0') {
         send_notice(client, "Uso: /msg <nick> <mensagem>");
+        return 1;
+    }
+
+    if (strcmp(target_nick, client->nick) == 0) {
+        send_notice(client, "Voce nao pode enviar mensagem privada para si mesmo.");
         return 1;
     }
 
@@ -736,6 +1002,8 @@ static int create_room(Client *client, const char *raw_name)
             rooms[i].active = 1;
             rooms[i].id     = i;
             snprintf(rooms[i].name, sizeof(rooms[i].name), "%s", room_name);
+            copy_limited(rooms[i].admin_nick, sizeof(rooms[i].admin_nick),
+                         client->nick);
             new_room_id = i;
             break;
         }
@@ -756,13 +1024,15 @@ static int create_room(Client *client, const char *raw_name)
     send_to_client(client, packet);
     mutex_unlock(&state_mutex);
 
+    /* Envia histórico da nova sala (geralmente vazio na criação). */
+    history_send(client, room_name);
+
     /* Anuncia saída da sala anterior aos que ficaram. */
     snprintf(notice, sizeof(notice), "%s saiu da sala.", client->nick);
     protocol_format_notice(packet, sizeof(packet), notice);
     broadcast_room(old_room_id, packet, client);
 
-    /* Anuncia entrada na nova sala (não há ninguém além do criador, mas
-     * clientes de outras salas podem entrar depois e ver o histórico). */
+    /* Anuncia entrada na nova sala. */
     snprintf(notice, sizeof(notice), "%s entrou na sala.", client->nick);
     protocol_format_notice(packet, sizeof(packet), notice);
     broadcast_room(new_room_id, packet, client);
@@ -781,6 +1051,7 @@ static int create_room(Client *client, const char *raw_name)
 static int join_room(Client *client, const char *raw_name)
 {
     char room_name[KC_MAX_ROOM_NAME];
+    char snap_name[KC_MAX_ROOM_NAME];
     char packet[KC_MAX_PACKET];
     char notice[KC_MAX_PACKET];
     int  old_room_id;
@@ -817,11 +1088,15 @@ static int join_room(Client *client, const char *raw_name)
 
     /* Move o cliente e confirma a entrada. */
     client->room_id = new_room_id;
+    copy_limited(snap_name, sizeof(snap_name),
+                 room_name_by_id_unlocked(new_room_id));
     snprintf(packet, sizeof(packet),
-             "[servidor] Voce entrou na sala %s.\n",
-             room_name_by_id_unlocked(new_room_id));
+             "[servidor] Voce entrou na sala %s.\n", snap_name);
     send_to_client(client, packet);
     mutex_unlock(&state_mutex);
+
+    /* Envia histórico das últimas KC_MAX_HISTORY_LINES mensagens da sala. */
+    history_send(client, snap_name);
 
     /* Notifica sala de origem. */
     snprintf(notice, sizeof(notice), "%s saiu da sala.", client->nick);
@@ -1001,6 +1276,34 @@ static int handle_command(Client *client, const char *message)
         mutex_lock(&state_mutex);
         send_to_client(client, packet);
         mutex_unlock(&state_mutex);
+        return 1;
+    }
+
+    /* /stats — exibe métricas do servidor (uptime, clientes, salas, mensagens) */
+    if (strcmp(message, "/stats") == 0) {
+        send_stats(client);
+        return 1;
+    }
+
+    /* /kick <nick> — remove usuário da sala (somente admin) */
+    if (strncmp(message, "/kick", 5) == 0) {
+        arg = skip_spaces(message + 5);
+        return handle_kick(client, arg);
+    }
+
+    /* /digitando — notifica a sala que o remetente está digitando.
+     * Enviado automaticamente pelo app macOS; não é salvo no histórico. */
+    if (strcmp(message, "/digitando") == 0) {
+        char   notice_text[KC_MAX_PACKET];
+        int    rid;
+
+        mutex_lock(&state_mutex);
+        rid = client->room_id;
+        mutex_unlock(&state_mutex);
+
+        snprintf(notice_text, sizeof(notice_text), "Digitando:%s", client->nick);
+        protocol_format_notice(packet, sizeof(packet), notice_text);
+        broadcast_room(rid, packet, client);
         return 1;
     }
 
@@ -1217,6 +1520,7 @@ static thread_return_t THREAD_CALL handle_client(void *arg)
     char    message[KC_MAX_MESSAGE];
     char    packet[KC_MAX_PACKET];
     char    notice[KC_MAX_PACKET];
+    char    room_name_snap[KC_MAX_ROOM_NAME];
     int     received;
     int     room_id;
 
@@ -1276,6 +1580,9 @@ static thread_return_t THREAD_CALL handle_client(void *arg)
     net_send_text(client->socket,
         "[servidor] Voce entrou no Lobby. Use /ajuda para ver comandos.\n");
 
+    /* Envia as últimas mensagens do Lobby (histórico persistido em disco). */
+    history_send(client, "Lobby");
+
     /* ── Fase 3: laço principal de mensagens ────────────────────────────── */
 
     while (client->active) {
@@ -1301,17 +1608,34 @@ static thread_return_t THREAD_CALL handle_client(void *arg)
             continue;
         }
 
+        /* ── Rate limiting: máximo KC_RATE_LIMIT_PER_SEC msgs/seg ────────── */
+        {
+            time_t now = time(NULL);
+            if (now != client->rate_window) {
+                client->rate_window = now;
+                client->rate_count  = 0;
+            }
+            client->rate_count++;
+            if (client->rate_count > KC_RATE_LIMIT_PER_SEC) {
+                send_notice(client,
+                    "Limite de mensagens atingido. Aguarde um instante.");
+                continue;
+            }
+        }
+
         /* Formata a mensagem no padrão "[sala] nick: texto\n". */
         mutex_lock(&state_mutex);
         room_id = client->room_id;
+        copy_limited(room_name_snap, sizeof(room_name_snap),
+                     room_name_by_id_unlocked(room_id));
         snprintf(packet, sizeof(packet), "[%s] %s: %s\n",
-                 room_name_by_id_unlocked(room_id),
-                 client->nick,
-                 message);
+                 room_name_snap, client->nick, message);
         mutex_unlock(&state_mutex);
 
-        printf("%s", packet);              /* log no servidor         */
-        broadcast_room(room_id, packet, client);  /* envia aos demais da sala */
+        printf("%s", packet);
+        broadcast_room(room_id, packet, client);
+        g_total_messages++;
+        history_append(room_name_snap, packet);
         /* Nota: o remetente é excluído do broadcast porque:
          *  - O cliente terminal já viu a própria mensagem via echo do stdin.
          *  - O cliente macOS adiciona a mensagem localmente ao enviá-la,
@@ -1376,8 +1700,10 @@ int server_run(const char *port)
         return 1;
     }
 
-    /* Passo 3: cria o Lobby (sala padrão). */
+    /* Passo 3: cria o Lobby e inicializa infraestrutura de histórico. */
+    g_start_time = time(NULL);
     init_rooms();
+    init_log_dir();
 
     /* Passo 4: cria socket TCP e coloca em listen. */
     server_socket = net_create_server_socket(port, KC_MAX_CLIENTS);
