@@ -158,6 +158,12 @@ jobs:
           name: linux-builds
           path: release/
 
+      # os artefatos chegam em subpastas (build/, dist/, macos/) — aplanar tudo
+      - name: Flatten artifacts
+        run: |
+          find release -mindepth 2 -type f -exec mv {} release/ \;
+          find release -mindepth 1 -type d -exec rm -rf {} + 2>/dev/null || true
+
       - name: Publish release (rolling latest)
         uses: ncipollo/release-action@v1
         with:
