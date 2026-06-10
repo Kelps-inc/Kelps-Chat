@@ -19,9 +19,9 @@ from typing import Callable, Optional
 from PySide6.QtCore import QObject, Qt, QTimer, Signal, QPoint
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QFrame, QHBoxLayout, QLabel,
+    QApplication, QFrame, QHBoxLayout, QLabel,
     QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton,
-    QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
 # ── Constants ─────────────────────────────────────────────────────────────────
@@ -47,16 +47,16 @@ C_BG_SIDE   = "#18191c"
 C_BG_MAIN   = "#1c1c1d"
 C_BG_HDR    = "#1c1c1d"
 C_DIVIDER   = "#2e3035"
-C_ACCENT    = "#2478ff"
-C_PURPLE    = "#7c3aed"
+C_ACCENT    = "#0A84FF"
+C_PURPLE    = "#BF5AF2"
 C_GREEN     = "#23c552"
 C_TEXT      = "#f0f2f5"
 C_TEXT_DIM  = "#9da3ad"
 C_SECONDARY = "#8c8f95"
-C_BUBBLE_L  = "#2478ff"    # local message
+C_BUBBLE_L  = "#0A84FF"    # local message
 C_BUBBLE_R  = "#303136"    # remote message
-C_DM_L      = "#7c3aed"    # local DM
-C_DM_R      = "#3b275a"    # remote DM
+C_DM_L      = "#BF5AF2"    # local DM
+C_DM_R      = "#5A3A73"    # remote DM
 C_HOVER     = "rgba(255,255,255,0.06)"
 
 # ── Stylesheet ────────────────────────────────────────────────────────────────
@@ -71,7 +71,7 @@ QMainWindow, #root {{ background: {C_BG_WIN}; }}
 #mainPanel {{ background: {C_BG_MAIN}; }}
 #channelHeader, #dmHeader {{ background: {C_BG_HDR}; border-bottom: 1px solid {C_DIVIDER}; }}
 #composerBar {{ background: {C_BG_HDR}; border-top: 1px solid {C_DIVIDER}; }}
-#voicePanel {{ background: rgba(36,120,255,0.05); border-bottom: 1px solid {C_DIVIDER}; }}
+#voicePanel {{ background: rgba(10,132,255,0.05); border-bottom: 1px solid {C_DIVIDER}; }}
 #sidebarHeader {{ background: rgba(255,255,255,0.03); border-bottom: 1px solid {C_DIVIDER}; }}
 #sectionLabel {{
     color: {C_SECONDARY};
@@ -185,6 +185,19 @@ def parse_private(line: str):
         colon = rest.index(":")
         return rest[:colon].strip(), rest[colon + 1:].strip()
     return "", rest
+
+def parse_room_message(line: str, fallback_room: str):
+    """Parse '[room] sender: body' → (room, sender, body)."""
+    if line.startswith("[") and not line.startswith("[servidor]"):
+        end = line.find("]")
+        colon = line.find(":")
+        if 0 < end < colon:
+            room = line[1:end].strip() or fallback_room
+            sender = line[end + 1:colon].strip()
+            body = line[colon + 1:].strip()
+            if sender:
+                return room, sender, body
+    return fallback_room, "", line
 
 # ── Transport classes ─────────────────────────────────────────────────────────
 
@@ -569,15 +582,55 @@ class TypingIndicatorWidget(QLabel):
         self.setText(t); self.setVisible(True)
 
 
+class EmptyStateWidget(QFrame):
+    """Centered empty state matching the macOS room/DM screens."""
+
+    def __init__(self, title: str, subtitle: str, badge: str,
+                 accent: str, parent=None):
+        super().__init__(parent)
+        self.setFrameShape(QFrame.NoFrame)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(24, 24, 24, 24)
+        outer.setSpacing(18)
+        outer.addStretch(1)
+
+        badge_lbl = QLabel(badge[:2].upper())
+        badge_lbl.setFixedSize(86, 86)
+        badge_lbl.setAlignment(Qt.AlignCenter)
+        badge_lbl.setStyleSheet(f"""
+            background: rgba(255,255,255,0.08);
+            border: 1px solid rgba(255,255,255,0.10);
+            border-radius: 43px;
+            color: {accent};
+            font-size: 28px;
+            font-weight: 800;
+        """)
+        outer.addWidget(badge_lbl, 0, Qt.AlignCenter)
+
+        title_lbl = QLabel(title)
+        title_lbl.setAlignment(Qt.AlignCenter)
+        title_lbl.setWordWrap(True)
+        title_lbl.setStyleSheet("color: #ffffff; font-size: 22px; font-weight: 800; background: transparent;")
+        outer.addWidget(title_lbl)
+
+        sub_lbl = QLabel(subtitle)
+        sub_lbl.setAlignment(Qt.AlignCenter)
+        sub_lbl.setWordWrap(True)
+        sub_lbl.setStyleSheet(f"color: {C_TEXT_DIM}; font-size: 14px; background: transparent;")
+        outer.addWidget(sub_lbl)
+
+        outer.addStretch(1)
+
+
 class UserListItem(QFrame):
-    """One user row in the channel user list, with right-click DM menu."""
+    """One user row in the channel user list, with click/secondary-click menu."""
 
     def __init__(self, nick: str, is_me: bool, is_speaking: bool,
                  on_open_dm: Optional[Callable] = None, parent=None):
         super().__init__(parent)
         self.nick       = nick
         self.on_open_dm = on_open_dm
-        self.setCursor(Qt.PointingHandCursor)
+        self.setCursor(Qt.PointingHandCursor if on_open_dm else Qt.ArrowCursor)
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self._context_menu)
 
@@ -591,6 +644,7 @@ class UserListItem(QFrame):
         avatar = QLabel(nick[:1].upper())
         avatar.setFixedSize(20, 20)
         avatar.setAlignment(Qt.AlignCenter)
+        avatar.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         avatar.setStyleSheet(f"""
             background: {avatar_color};
             border-radius: 10px;
@@ -602,6 +656,7 @@ class UserListItem(QFrame):
         layout.addWidget(avatar)
 
         label = QLabel(nick + (" (eu)" if is_me else ""))
+        label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         label.setStyleSheet(f"""
             color: {'#f0f2f5' if is_me else C_TEXT_DIM};
             font-size: 11px;
@@ -611,9 +666,19 @@ class UserListItem(QFrame):
         layout.addWidget(label)
         layout.addStretch()
 
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and self.on_open_dm:
+            self._show_options(self.rect().bottomLeft())
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
     def _context_menu(self, pos: QPoint) -> None:
         if not self.on_open_dm:
             return
+        self._show_options(pos)
+
+    def _show_options(self, pos: QPoint) -> None:
         menu = QMenu(self)
         act = menu.addAction("Mensagem direta")
         act.triggered.connect(self.on_open_dm)
@@ -639,8 +704,8 @@ class ChannelRowWidget(QFrame):
         hl.setContentsMargins(9, 6, 9, 6)
         hl.setSpacing(7)
 
-        icon = QLabel("◀" if is_current else "▷")
-        icon.setFixedWidth(14)
+        icon = QLabel("🔊" if is_current else "🔈")
+        icon.setFixedWidth(18)
         color = C_ACCENT if is_current else C_SECONDARY
         icon.setStyleSheet(f"color: {color}; font-size: 11px; background: transparent;")
         hl.addWidget(icon)
@@ -763,8 +828,14 @@ class KelpsChatWindow(QMainWindow):
 
         icon_path = resource_path("apps", "macos", "KelpsChatMac",
                                   "Resources", "Assets", "KelpsChatIcon.png")
+        self._app_icon = QIcon(str(icon_path)) if icon_path.exists() else QIcon()
         if icon_path.exists():
-            self.setWindowIcon(QIcon(str(icon_path)))
+            self.setWindowIcon(self._app_icon)
+        self._tray: Optional[QSystemTrayIcon] = None
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self._tray = QSystemTrayIcon(self._app_icon, self)
+            self._tray.setToolTip(APP_NAME)
+            self._tray.show()
 
         # ── App state ────────────────────────────────────────────────────────
         self.rooms:         list[str]         = ["Lobby"]
@@ -775,6 +846,7 @@ class KelpsChatWindow(QMainWindow):
         self.speaking_users: set[str]         = set()
         self.speaking_until: dict[str, float] = {}
         self.connected:     bool              = False
+        self.connection_state: str            = "disconnected"
         self.voice_enabled: bool              = False
         self.muted:         bool              = False
 
@@ -782,6 +854,7 @@ class KelpsChatWindow(QMainWindow):
         self.dm_convs:      dict[str, list]   = {}  # partner → list[Message]
         self.active_dm:     Optional[str]      = None
         self.unread_dms:    set[str]           = set()
+        self._create_channel_expanded: bool    = False
 
         # Typing
         self.typing_users:  list[str]         = []
@@ -790,6 +863,7 @@ class KelpsChatWindow(QMainWindow):
 
         # History receive tracking
         self._recv_history = False
+        self._scroll_pending = False
 
         # Bridge + transports
         self.bridge = Bridge()
@@ -899,20 +973,26 @@ class KelpsChatWindow(QMainWindow):
         self.host_input.setPlaceholderText("IP do servidor")
         cl.addWidget(self.host_input)
 
-        row2 = QHBoxLayout(); row2.setSpacing(6)
         self.port_input = QLineEdit(str(DEFAULT_PORT))
         self.port_input.setPlaceholderText("Porta")
-        self.port_input.setFixedWidth(64)
+        self.port_input.setVisible(False)
         self.nick_input = QLineEdit(os.environ.get("USERNAME") or os.environ.get("USER") or "Kelps")
         self.nick_input.setPlaceholderText("Nickname")
-        row2.addWidget(self.port_input)
-        row2.addWidget(self.nick_input, 1)
-        cl.addLayout(row2)
+        cl.addWidget(self.nick_input)
 
+        button_row = QHBoxLayout(); button_row.setSpacing(7)
         self._connect_btn = QPushButton("Conectar")
         self._connect_btn.setObjectName("primary")
         self._connect_btn.clicked.connect(self._toggle_connection)
-        cl.addWidget(self._connect_btn)
+        button_row.addWidget(self._connect_btn, 1)
+
+        self._conn_disc_btn = QPushButton("⏻")
+        self._conn_disc_btn.setToolTip("Desconectar")
+        self._conn_disc_btn.setFixedWidth(36)
+        self._conn_disc_btn.setEnabled(False)
+        self._conn_disc_btn.clicked.connect(self._disconnect)
+        button_row.addWidget(self._conn_disc_btn)
+        cl.addLayout(button_row)
         vl.addWidget(self._conn_panel)
 
         div2 = QFrame(); div2.setFrameShape(QFrame.HLine)
@@ -1039,6 +1119,9 @@ class KelpsChatWindow(QMainWindow):
         self._msg_layout.setSpacing(2)
         self._msg_layout.addStretch()
         self._msg_scroll.setWidget(self._msg_content)
+        self._msg_scroll.verticalScrollBar().rangeChanged.connect(
+            lambda _min, _max: self._scroll_bottom() if self._scroll_pending else None
+        )
         vl.addWidget(self._msg_scroll, 1)
 
         # ── Typing indicator ──────────────────────────────────────────────────
@@ -1068,7 +1151,7 @@ class KelpsChatWindow(QMainWindow):
                 padding: 7px 14px;
                 font-size: 13px;
             }
-            QLineEdit:focus { border-color: #2478ff; }
+            QLineEdit:focus { border-color: #0A84FF; }
         """)
         cl.addWidget(self.msg_input, 1)
 
@@ -1085,7 +1168,7 @@ class KelpsChatWindow(QMainWindow):
         hdr = QFrame(); hdr.setObjectName("channelHeader"); hdr.setFixedHeight(58)
         hl = QHBoxLayout(hdr); hl.setContentsMargins(16, 0, 16, 0); hl.setSpacing(10)
 
-        self._hdr_icon = QLabel("▮")
+        self._hdr_icon = QLabel("🔊")
         self._hdr_icon.setStyleSheet(f"color: {C_ACCENT}; font-size: 18px; font-weight: 900; background: transparent;")
         hl.addWidget(self._hdr_icon)
 
@@ -1202,6 +1285,19 @@ class KelpsChatWindow(QMainWindow):
         self.active_dm = partner
         self.unread_dms.discard(partner)
         self._refresh_all()
+        self.msg_input.setFocus()
+
+    def _activate_dm(self, partner: str) -> None:
+        """Switch the main view to a DM conversation, matching the macOS app."""
+        if not partner:
+            return
+        if partner not in self.dm_convs:
+            self.dm_convs[partner] = self._load_dm_history(partner)
+        self.active_dm = partner
+        self.unread_dms.discard(partner)
+        self._typing_widget.clear_all()
+        self._refresh_all()
+        self.msg_input.setFocus()
 
     def _close_dm(self) -> None:
         self.active_dm = None
@@ -1211,6 +1307,8 @@ class KelpsChatWindow(QMainWindow):
         if partner not in self.dm_convs:
             self.dm_convs[partner] = self._load_dm_history(partner)
         self.dm_convs[partner].append(msg)
+        if self.active_dm == partner:
+            self._refresh_messages()
 
     # ── Send logic ────────────────────────────────────────────────────────────
 
@@ -1227,7 +1325,7 @@ class KelpsChatWindow(QMainWindow):
                           is_local=True, is_private=True)
             self._append_dm(partner, msg)
             self._save_dm(partner, msg.sender, text)
-            self._refresh_messages()
+            self._activate_dm(partner)
             return
 
         if text == "/sair":
@@ -1246,7 +1344,7 @@ class KelpsChatWindow(QMainWindow):
             self._append_dm(partner, msg)
             self._save_dm(partner, msg.sender, body)
             # Abre o painel DM automaticamente para o remetente
-            self.open_dm(partner)
+            self._activate_dm(partner)
             return
 
         ok = self.transport.send_line(text)
@@ -1273,7 +1371,10 @@ class KelpsChatWindow(QMainWindow):
             self._room_store[room] = []
         self._room_store[room].append(msg)
         if room == self.current_room and self.active_dm is None:
-            self._add_msg_widget(msg)
+            if len(self._room_store[room]) == 1:
+                self._refresh_messages()
+            else:
+                self._add_msg_widget(msg)
 
     def _get_room_msgs(self, room: str) -> list:
         if not hasattr(self, "_room_store"):
@@ -1314,7 +1415,8 @@ class KelpsChatWindow(QMainWindow):
             self._save_dm(sender, sender, body)
             if self.active_dm != sender:
                 self.unread_dms.add(sender)
-            self.open_dm(sender)
+            self._activate_dm(sender)
+            self._notify(f"Mensagem direta de {sender}", body)
             return
 
         # Erros de DM → mostra no painel DM se estiver aberto
@@ -1361,22 +1463,32 @@ class KelpsChatWindow(QMainWindow):
         # Display in chat
         is_notice  = line.startswith("[servidor]")
         is_history = self._recv_history
-        msg = Message(text=line, is_notice=is_notice, is_history=is_history,
-                      room=self.current_room)
+        room, sender, body = parse_room_message(line, self.current_room)
+        if sender:
+            self._typing_widget.remove_user(sender)
+        msg = Message(text=body, is_notice=is_notice, is_history=is_history,
+                      room=room, sender=sender,
+                      is_local=(sender == self.nick_input.text().strip()))
         self._append_room(msg)
+        if not is_notice and sender and sender != self.nick_input.text().strip() and not self.isActiveWindow():
+            self._notify(f"{sender} em #{room}", body)
 
     def _on_state(self, state: str) -> None:
+        self.connection_state = state
         self.connected = (state == "connected")
         if state == "connected":
             self._connect_btn.setText("Desconectar")
+            self._conn_disc_btn.setEnabled(True)
             self._conn_panel.setVisible(False)
             self._add_notice("Conectado. Digite /ajuda para ver comandos.")
             self._sync_timer.start(7000)
             QTimer.singleShot(400, self._auto_refresh)
         elif state == "connecting":
             self._connect_btn.setText("Conectando...")
+            self._conn_disc_btn.setEnabled(False)
         else:
             self._connect_btn.setText("Conectar")
+            self._conn_disc_btn.setEnabled(False)
             self._conn_panel.setVisible(True)
             self.voice_enabled = False
             self.voice_users   = []
@@ -1457,18 +1569,25 @@ class KelpsChatWindow(QMainWindow):
     # ── Speaking tracking ──────────────────────────────────────────────────────
 
     def _mark_speaking_remote(self, nick: str) -> None:
+        was_speaking = nick in self.speaking_until
+        was_listed = nick in self.voice_users
         self.speaking_until[nick] = time.monotonic() + 0.9
-        if nick not in self.voice_users: self.voice_users.append(nick)
-        self._refresh_voice_panel()
-        self._refresh_sidebar()
+        if not was_listed:
+            self.voice_users.append(nick)
+        if not was_speaking or not was_listed:
+            self._refresh_voice_panel()
+            self._refresh_sidebar()
 
     def _mark_speaking_local(self, flag: bool) -> None:
         nick = self.nick_input.text().strip()
+        was_speaking = nick in self.speaking_until
         if flag:
             self.speaking_until[nick] = time.monotonic() + 0.9
         else:
             self.speaking_until.pop(nick, None)
-        self._refresh_voice_panel()
+        if flag != was_speaking:
+            self._refresh_voice_panel()
+            self._refresh_sidebar()
 
     def _tick_speaking(self) -> None:
         now = time.monotonic()
@@ -1567,7 +1686,7 @@ class KelpsChatWindow(QMainWindow):
             else:
                 self._hdr_sub.setText("Aguardando conexão")
             n = max(len(self.room_users), 1 if self.connected else 0)
-            self._hdr_users.setText(f"☷ {n}")
+            self._hdr_users.setText(f"👥 {n}")
             self._hdr_leave_btn.setVisible(
                 self.current_room != "Lobby" and self.connected)
             self._hdr_stats_btn.setVisible(self.connected)
@@ -1577,6 +1696,8 @@ class KelpsChatWindow(QMainWindow):
         # Connection dot
         if self.connected:
             self._conn_dot.setStyleSheet(f"color: {C_GREEN}; font-size: 10px;")
+        elif self.connection_state == "connecting":
+            self._conn_dot.setStyleSheet("color: #ff9f0a; font-size: 10px;")
         else:
             self._conn_dot.setStyleSheet(f"color: {C_SECONDARY}; font-size: 10px;")
 
@@ -1618,17 +1739,7 @@ class KelpsChatWindow(QMainWindow):
 
         # Create channel button
         if self.connected:
-            create_btn = QPushButton("＋  Criar canal")
-            create_btn.setStyleSheet(f"""
-                background: transparent;
-                border: 0;
-                color: {C_TEXT_DIM};
-                font-size: 12px;
-                text-align: left;
-                padding: 9px 9px;
-            """)
-            create_btn.clicked.connect(self._create_room_dialog)
-            self._tree_layout.insertWidget(idx, create_btn)
+            self._tree_layout.insertWidget(idx, self._build_create_channel_row())
             idx += 1
 
         # DM section
@@ -1659,11 +1770,27 @@ class KelpsChatWindow(QMainWindow):
         else:
             msgs = self._get_room_msgs(self.current_room)
 
-        for msg in msgs:
-            w = MessageRow(msg, my_nick)
+        if not msgs:
+            if self.active_dm:
+                title = self.active_dm
+                subtitle = "Nenhuma mensagem ainda.\nSeja o primeiro a dizer oi!"
+                badge = self.active_dm[:1]
+                accent = C_PURPLE
+            else:
+                title = f"Canal {self.current_room}" if self.connected else "Desconectado"
+                subtitle = ("Nenhuma mensagem ainda. Diga oi!"
+                            if self.connected else
+                            "Conecte-se ao servidor para começar.")
+                badge = "⌁"
+                accent = C_ACCENT
+            w = EmptyStateWidget(title, subtitle, badge, accent)
             self._msg_layout.insertWidget(self._msg_layout.count() - 1, w)
+        else:
+            for msg in msgs:
+                w = MessageRow(msg, my_nick)
+                self._msg_layout.insertWidget(self._msg_layout.count() - 1, w)
 
-        QTimer.singleShot(0, self._scroll_bottom)
+        self._schedule_scroll_bottom()
 
     def _add_msg_widget(self, msg: Message) -> None:
         if self.active_dm:
@@ -1671,14 +1798,21 @@ class KelpsChatWindow(QMainWindow):
         my_nick = self.nick_input.text().strip()
         w = MessageRow(msg, my_nick)
         self._msg_layout.insertWidget(self._msg_layout.count() - 1, w)
-        QTimer.singleShot(0, self._scroll_bottom)
+        self._schedule_scroll_bottom()
+
+    def _schedule_scroll_bottom(self) -> None:
+        self._scroll_pending = True
+        for delay in (0, 20, 80):
+            QTimer.singleShot(delay, self._scroll_bottom)
 
     def _scroll_bottom(self) -> None:
+        self._msg_content.adjustSize()
         sb = self._msg_scroll.verticalScrollBar()
         sb.setValue(sb.maximum())
+        self._scroll_pending = False
 
     def _refresh_voice_panel(self) -> None:
-        visible = self.voice_enabled or bool(self.voice_users)
+        visible = self.voice_enabled
         self._voice_panel.setVisible(visible and self.active_dm is None)
         if not visible: return
         # Clear cards
@@ -1723,13 +1857,13 @@ class KelpsChatWindow(QMainWindow):
             self._send_btn.setObjectName("sendBtnDM")
             self.msg_input.setStyleSheet("""
                 QLineEdit {
-                    background: rgba(124,58,237,0.12);
-                    border: 1px solid rgba(124,58,237,0.35);
+                    background: rgba(191,90,242,0.12);
+                    border: 1px solid rgba(191,90,242,0.35);
                     border-radius: 20px;
                     padding: 7px 14px;
                     font-size: 13px;
                 }
-                QLineEdit:focus { border-color: #7c3aed; }
+                QLineEdit:focus { border-color: #BF5AF2; }
             """)
         else:
             self._composer_icon.setText("💬")
@@ -1743,7 +1877,7 @@ class KelpsChatWindow(QMainWindow):
                     padding: 7px 14px;
                     font-size: 13px;
                 }
-                QLineEdit:focus { border-color: #2478ff; }
+                QLineEdit:focus { border-color: #0A84FF; }
             """)
         # Reapply stylesheet to update objectName-based styling
         self._send_btn.style().unpolish(self._send_btn)
@@ -1757,17 +1891,57 @@ class KelpsChatWindow(QMainWindow):
         elif self.active_dm is None:
             self._refresh_all()
 
-    def _create_room_dialog(self) -> None:
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Criar canal")
-        dlg.setStyleSheet(f"background: {C_BG_WIN};")
-        vl = QVBoxLayout(dlg); vl.setSpacing(10)
-        field = QLineEdit(); field.setPlaceholderText("Nome do canal")
-        ok_btn = QPushButton("Criar"); ok_btn.setObjectName("primary")
-        vl.addWidget(QLabel("Nome do canal:")); vl.addWidget(field); vl.addWidget(ok_btn)
-        ok_btn.clicked.connect(dlg.accept)
-        if dlg.exec() == QDialog.Accepted and field.text().strip():
-            self.transport.send_line(f"/criar {field.text().strip()}")
+    def _build_create_channel_row(self) -> QFrame:
+        frame = QFrame()
+        vl = QVBoxLayout(frame)
+        vl.setContentsMargins(0, 4, 0, 0)
+        vl.setSpacing(6)
+
+        btn = QPushButton("+  Criar canal")
+        btn.setStyleSheet(f"""
+            background: transparent;
+            border: 0;
+            color: {C_TEXT_DIM};
+            font-size: 12px;
+            text-align: left;
+            padding: 6px 9px;
+        """)
+        btn.clicked.connect(self._toggle_create_channel)
+        vl.addWidget(btn)
+
+        if self._create_channel_expanded:
+            row = QHBoxLayout(); row.setContentsMargins(24, 0, 6, 0); row.setSpacing(6)
+            field = QLineEdit()
+            field.setPlaceholderText("Nome do canal")
+            field.returnPressed.connect(lambda f=field: self._submit_create_channel(f.text()))
+            row.addWidget(field, 1)
+
+            add_btn = QPushButton("+")
+            add_btn.setFixedSize(26, 26)
+            add_btn.setObjectName("primary")
+            add_btn.clicked.connect(lambda _=False, f=field: self._submit_create_channel(f.text()))
+            row.addWidget(add_btn)
+            vl.addLayout(row)
+            QTimer.singleShot(0, field.setFocus)
+
+        return frame
+
+    def _toggle_create_channel(self) -> None:
+        self._create_channel_expanded = not self._create_channel_expanded
+        self._refresh_sidebar()
+
+    def _submit_create_channel(self, name: str) -> None:
+        room = name.strip()
+        if not room:
+            return
+        self.transport.send_line(f"/criar {room}")
+        self._create_channel_expanded = False
+        self._refresh_sidebar()
+
+    def _notify(self, title: str, body: str) -> None:
+        QApplication.alert(self, 0)
+        if self._tray and self._tray.isVisible():
+            self._tray.showMessage(title, body)
 
     def report_error(self, title: str, exc: BaseException) -> None:
         text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
